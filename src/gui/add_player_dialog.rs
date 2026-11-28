@@ -34,6 +34,11 @@ fn parse_player_input(input: &str) -> Option<PlayerInput> {
         return Some(PlayerInput::SteamId(steamid));
     }
 
+    let url = parse_steam_profile_url(input)?;
+    parse_steam_profile_path(url.path())
+}
+
+fn parse_steam_profile_url(input: &str) -> Option<Url> {
     let url = if input.contains("://") {
         Url::parse(input).ok()?
     } else {
@@ -50,8 +55,11 @@ fn parse_player_input(input: &str) -> Option<PlayerInput> {
     {
         return None;
     }
+    Some(url)
+}
 
-    let path = url.path().strip_prefix('/')?;
+fn parse_steam_profile_path(path: &str) -> Option<PlayerInput> {
+    let path = path.strip_prefix('/')?;
     let path = path.strip_suffix('/').unwrap_or(path);
     let (kind, value) = path.split_once('/')?;
     match kind {

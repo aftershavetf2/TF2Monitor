@@ -658,38 +658,37 @@ fn actions_menu_shows_serious_sourcebans_after_tf2bd_with_badge_colors() {
             });
         })
     };
-    let actions = frame(vec![])
-        .shapes
-        .into_iter()
-        .find_map(|shape| match shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "Actions" => {
-                Some(text.pos + text.galley.size() / 2.0)
-            }
-            _ => None,
-        })
-        .unwrap();
+    let actions = text_shapes(&frame(vec![]))
+        .find(|text| text.galley.text() == "Actions")
+        .map(|text| text.pos + text.galley.size() / 2.0)
+        .expect("The Actions menu is visible");
     frame(pointer(actions, true));
     frame(pointer(actions, false));
     let menu = frame(vec![]);
-    let mut rows: Vec<_> = menu
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => {
-                Some((text.pos.y + text.galley.size().y / 2.0, text.galley.text()))
-            }
-            _ => None,
-        })
+    let row_y = assert_sourcebans_follows_tf2bd(&menu);
+    assert_sourcebans_badge_colors(&menu, row_y);
+}
+
+fn text_shapes(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
+    output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn assert_sourcebans_follows_tf2bd(menu: &egui::FullOutput) -> f32 {
+    let mut rows: Vec<_> = text_shapes(menu)
+        .map(|text| (text.pos.y + text.galley.size().y / 2.0, text.galley.text()))
         .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-    assert!(
-        rows.windows(2)
-            .any(|pair| [pair[0].1, pair[1].1] == ["TF2BD", "Serious SourceBans"])
-    );
-    let (row_y, _) = rows
-        .iter()
-        .find(|(_, label)| *label == "Serious SourceBans")
-        .unwrap();
+    let pair = rows
+        .windows(2)
+        .find(|pair| [pair[0].1, pair[1].1] == ["TF2BD", "Serious SourceBans"])
+        .expect("Serious SourceBans follows TF2BD");
+    pair[1].0
+}
+
+fn assert_sourcebans_badge_colors(menu: &egui::FullOutput, row_y: f32) {
     let (foreground, background) = super::colors::SOURCEBAN_BADGE_COLORS;
     let checkbox = menu
         .shapes
@@ -697,7 +696,7 @@ fn actions_menu_shows_serious_sourcebans_after_tf2bd_with_badge_colors() {
         .find_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
                 if rect.rect.size() == egui::Vec2::splat(theme::COLORED_CHECKBOX_SIZE)
-                    && rect.rect.y_range().contains(*row_y)
+                    && rect.rect.y_range().contains(row_y)
                     && rect.fill == background =>
             {
                 Some(rect.rect)

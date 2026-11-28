@@ -20,6 +20,7 @@ use crate::{
         steamapi::SteamApiMsg,
     },
 };
+use diesel::{QueryResult, SqliteConnection};
 use jiff::Timestamp;
 use std::{
     collections::{HashMap, HashSet},
@@ -355,142 +356,93 @@ impl SteamApiThread {
     }
 
     fn fetch_friends(&mut self, lobby: &Lobby) {
-        let players = self.get_players_without_friends(lobby);
         let current_time = Timestamp::now().as_second();
-
-        for player in players {
-            let steamid = player.steamid;
-
-            if player.steam_info.is_some() {
-                // Check database
-                if let Ok(mut conn) = self.db.get() {
-                    // Get friendships from database first
-                    if let Ok(friendships) =
-                        queries::get_friendships(&mut conn, steamid.to_u64() as i64, false)
-                    {
-                        // Convert to HashSet<SteamID>
-                        let friends: HashSet<SteamID> = friendships
-                            .iter()
-                            .map(|f| {
-                                // Check if this is a direct or reverse friendship
-                                if f.steam_id == steamid.to_u64() as i64 {
-                                    SteamID::from_u64(f.friend_steam_id as u64)
-                                } else {
-                                    SteamID::from_u64(f.steam_id as u64)
-                                }
-                            })
-                            .collect();
-
-                        // Check if we need to refresh by looking at the account's friends_fetched timestamp
-                        // This check should happen even if friends list is empty (player might have 0 friends)
-                        let should_refresh = if let Ok(Some(account)) =
-                            queries::get_account_by_steam_id(&mut conn, steamid.to_u64() as i64)
-                        {
-                            // Only refresh if timestamp exists AND is outdated
-                            account
-                                .friends_fetched
-                                .map(|ts| current_time - ts > DB_CACHE_TTL_FRIENDLIST_SECONDS)
-                                .unwrap_or(true) // If no timestamp exists, fetch from API
-                        } else {
-                            true // If no account exists, fetch from API
-                        };
-
-                        if should_refresh {
-                            // If friends list is not empty, send cached data first so UI has something to show
-                            if !friends.is_empty() {
-                                log::info!(
-                                    "Sending outdated cached friends for {}, will refresh",
-                                    player.name
-                                );
-                                self.send(SteamApiMsg::FriendsList(steamid, friends));
-                            }
-                            // Continue to fetch fresh data below
-                        } else {
-                            // Data is fresh, use cached data (even if empty)
-                            // log::info!("Fetched from database friends of {}", player.name);
-                            self.send(SteamApiMsg::FriendsList(steamid, friends));
-                            continue;
-                        }
-                    }
-                }
-
-                // Not in cache or outdated, fetch from Steam API
-                log::info!("Fetching friends of {}", player.name);
-                if let Some(friends) = self.steam_api.get_friendlist(steamid) {
-                    let mut display_friends = friends.clone();
-
-                    // Preserve known friendships in the UI even if the live profile no longer
-                    // exposes them, so players cannot hide old relationships by clearing their
-                    // friend list after we have already observed it.
-                    if let Ok(mut conn) = self.db.get()
-                        && let Ok(friendships) =
-                            queries::get_friendships(&mut conn, steamid.to_u64() as i64, false)
-                    {
-                        display_friends.extend(friendships.iter().map(|f| {
-                            if f.steam_id == steamid.to_u64() as i64 {
-                                SteamID::from_u64(f.friend_steam_id as u64)
-                            } else {
-                                SteamID::from_u64(f.steam_id as u64)
-                            }
-                        }));
-                    }
-
-                    self.send(SteamApiMsg::FriendsList(steamid, display_friends));
-
-                    // Persist to database
-                    if let Ok(mut conn) = self.db.get() {
-                        let current_time = Timestamp::now().as_second();
-
-                        // Insert/update each friendship
-                        for friend_steamid in &friends {
-                            // Get friend name from lobby if available
-                            let friend_name = lobby
-                                .get_player(None, Some(*friend_steamid))
-                                .map(|p| p.name.clone())
-                                .unwrap_or_else(|| String::from("Unknown"));
-
-                            let new_friendship = NewFriendship {
-                                steam_id: steamid.to_u64() as i64,
-                                friend_steam_id: friend_steamid.to_u64() as i64,
-                                friend_name,
-                                friend_date: current_time,
-                                unfriend_date: None,
-                            };
-
-                            if let Err(e) = self.persisted(
-                                *friend_steamid,
-                                self.persisted(
-                                    steamid,
-                                    queries::upsert_friendship(&mut conn, new_friendship),
-                                ),
-                            ) {
-                                log::error!(
-                                    "Failed to persist friendship {}->{}: {}",
-                                    steamid.to_u64(),
-                                    friend_steamid.to_u64(),
-                                    e
-                                );
-                            }
-                        }
-
-                        // Update friends_fetched timestamp
-                        if let Err(e) = self.persisted(
-                            steamid,
-                            queries::update_account_friends_fetched(
-                                &mut conn,
-                                steamid.to_u64() as i64,
-                                current_time,
-                            ),
-                        ) {
-                            log::error!(
-                                "Failed to update friends_fetched for {}: {}",
-                                steamid.to_u64(),
-                                e
-                            );
-                        }
-                    }
-                }
+        for player in self.get_players_without_friends(lobby) {
+            if player.steam_info.is_none() || self.send_cached_friends(player, current_time) {
+                continue;
             }
+
+            log::info!("Fetching friends of {}", player.name);
+            if let Some(friends) = self.steam_api.get_friendlist(player.steamid) {
+                self.send_live_friends(player.steamid, &friends);
+                self.save_friends(lobby, player.steamid, &friends);
+            }
+        }
+    }
+
+    /// Sends usable cached data and returns whether it is fresh enough to skip the live fetch.
+    fn send_cached_friends(&mut self, player: &Player, current_time: i64) -> bool {
+        let Ok(mut conn) = self.db.get() else {
+            return false;
+        };
+        let steamid = player.steamid;
+        let Ok(friends) = load_cached_friend_ids(&mut conn, steamid) else {
+            return false;
+        };
+        let fresh = queries::get_account_by_steam_id(&mut conn, steamid.to_u64() as i64)
+            .ok()
+            .flatten()
+            .and_then(|account| account.friends_fetched)
+            .is_some_and(|timestamp| current_time - timestamp <= DB_CACHE_TTL_FRIENDLIST_SECONDS);
+
+        if fresh {
+            self.send(SteamApiMsg::FriendsList(steamid, friends));
+        } else if !friends.is_empty() {
+            log::info!(
+                "Sending outdated cached friends for {}, will refresh",
+                player.name
+            );
+            self.send(SteamApiMsg::FriendsList(steamid, friends));
+        }
+        fresh
+    }
+
+    fn send_live_friends(&mut self, steamid: SteamID, friends: &HashSet<SteamID>) {
+        // Keep known relationships visible if the live profile no longer lists them.
+        let mut display_friends = match self.db.get() {
+            Ok(mut conn) => load_cached_friend_ids(&mut conn, steamid).unwrap_or_default(),
+            Err(_) => HashSet::new(),
+        };
+        display_friends.extend(friends.iter().copied());
+        self.send(SteamApiMsg::FriendsList(steamid, display_friends));
+    }
+
+    fn save_friends(&self, lobby: &Lobby, steamid: SteamID, friends: &HashSet<SteamID>) {
+        let Ok(mut conn) = self.db.get() else {
+            return;
+        };
+        let id = steamid.to_u64() as i64;
+        let current_time = Timestamp::now().as_second();
+        for &friend_steamid in friends {
+            let friend_name = lobby
+                .get_player(None, Some(friend_steamid))
+                .map(|player| player.name.clone())
+                .unwrap_or_else(|| String::from("Unknown"));
+            let friendship = NewFriendship {
+                steam_id: id,
+                friend_steam_id: friend_steamid.to_u64() as i64,
+                friend_name,
+                friend_date: current_time,
+                unfriend_date: None,
+            };
+            let saved = queries::upsert_friendship(&mut conn, friendship);
+            if let Err(error) = self.persisted(friend_steamid, self.persisted(steamid, saved)) {
+                log::error!(
+                    "Failed to persist friendship {}->{}: {error}",
+                    steamid.to_u64(),
+                    friend_steamid.to_u64(),
+                );
+            }
+        }
+
+        if let Err(error) = self.persisted(
+            steamid,
+            queries::update_account_friends_fetched(&mut conn, id, current_time),
+        ) {
+            log::error!(
+                "Failed to update friends_fetched for {}: {error}",
+                steamid.to_u64()
+            );
         }
     }
 
@@ -837,74 +789,11 @@ impl SteamApiThread {
     }
 
     fn fetch_comments(&mut self, lobby: &Lobby) {
-        let mut comments_to_fetch = Vec::new();
         let current_time = Timestamp::now().as_second();
-
-        for player in lobby.players.iter() {
-            if player.profile_comments.is_none() {
-                // Check database
-                if let Ok(mut conn) = self.db.get() {
-                    // Get comments from database first
-                    if let Ok(db_comments) = queries::get_active_comments_for_account(
-                        &mut conn,
-                        player.steamid.to_u64() as i64,
-                    ) {
-                        // Convert database comments to SteamProfileComment
-                        let comments: Vec<SteamProfileComment> = db_comments
-                            .iter()
-                            .map(|c| SteamProfileComment {
-                                name: c.writer_name.clone(),
-                                avatar_thumb: c.writer_avatar_thumb.clone(),
-                                steamid: SteamID::from_u64(c.writer_steam_id as u64),
-                                comment: c.comment.clone(),
-                            })
-                            .collect();
-
-                        // Check if we need to refresh by looking at the account's comments_fetched timestamp
-                        let should_refresh = if let Ok(Some(account)) =
-                            queries::get_account_by_steam_id(
-                                &mut conn,
-                                player.steamid.to_u64() as i64,
-                            ) {
-                            // No timestamp means we have never fetched comments for this profile,
-                            // even if the database currently has zero cached rows.
-                            account
-                                .comments_fetched
-                                .map(|ts| current_time - ts > DB_CACHE_TTL_COMMENTS_SECONDS)
-                                .unwrap_or(true)
-                        } else {
-                            true
-                        };
-
-                        // Populate thumbnails for comments cached before avatar support.
-                        let missing_avatars = comments.iter().any(|c| c.avatar_thumb.is_empty());
-                        let should_refresh =
-                            DB_CACHE_TTL_COMMENTS_SECONDS <= 0 || should_refresh || missing_avatars;
-                        if should_refresh {
-                            // Only send cached comments if we actually have some.
-                            // An empty DB result is not a real cache hit and should not mark
-                            // the player as "done", otherwise only the first few queued
-                            // profiles ever get a live fetch.
-                            if !comments.is_empty() && !missing_avatars {
-                                log::info!(
-                                    "Sending outdated cached comments for {}, will refresh",
-                                    player.name
-                                );
-                                self.send(SteamApiMsg::ProfileComments(player.steamid, comments));
-                            }
-                            // Mark for refresh
-                            comments_to_fetch.push(player.steamid);
-                            continue;
-                        } else {
-                            // Data is fresh or no timestamp, use cached data
-                            log::info!("Using cached comments from database for {}", player.name);
-                            self.send(SteamApiMsg::ProfileComments(player.steamid, comments));
-                            continue;
-                        }
-                    }
-                }
-
-                // No cache hit, mark for fetch
+        let mut comments_to_fetch = Vec::new();
+        for player in &lobby.players {
+            if player.profile_comments.is_none() && !self.send_cached_comments(player, current_time)
+            {
                 comments_to_fetch.push(player.steamid);
             }
         }
@@ -914,60 +803,118 @@ impl SteamApiThread {
             .take(NUM_PROFILE_COMMENTS_TO_FETCH)
         {
             if let Some(player) = lobby.get_player(None, Some(steamid)) {
-                log::info!("Fetching profile comments for {}", player.name);
-
-                let comments = get_steam_profile_comments(steamid.to_u64());
-                if let Some(comments) = comments {
-                    self.send(SteamApiMsg::ProfileComments(steamid, comments.clone()));
-
-                    // Persist to database
-                    if let Ok(mut conn) = self.db.get() {
-                        let current_time = Timestamp::now().as_second();
-
-                        for comment in &comments {
-                            let new_comment = NewComment {
-                                steam_id: steamid.to_u64() as i64,
-                                writer_steam_id: comment.steamid.to_u64() as i64,
-                                writer_name: comment.name.clone(),
-                                writer_avatar_thumb: comment.avatar_thumb.clone(),
-                                comment: comment.comment.clone(),
-                                created_date: current_time,
-                                deleted_date: None,
-                            };
-
-                            if let Err(e) = self
-                                .persisted(steamid, queries::insert_comment(&mut conn, new_comment))
-                            {
-                                log::debug!("Comment already exists or error: {}", e);
-                            }
-                        }
-
-                        // Update comments_fetched timestamp
-                        if let Err(e) = self.persisted(
-                            steamid,
-                            queries::update_account_comments_fetched(
-                                &mut conn,
-                                steamid.to_u64() as i64,
-                                current_time,
-                            ),
-                        ) {
-                            log::error!(
-                                "Failed to update comments_fetched for {}: {}",
-                                steamid.to_u64(),
-                                e
-                            );
-                        }
-                    }
-                } else {
-                    log::info!("Error fetching comments for {}", steamid.to_u64());
-
-                    // Set to empty comments to avoid fetching again
-                    let comments = Vec::new();
-                    self.send(SteamApiMsg::ProfileComments(steamid, comments));
-                }
+                self.fetch_live_comments(player);
             }
         }
     }
+
+    /// Sends usable cached data and returns whether it is fresh enough to skip the live fetch.
+    fn send_cached_comments(&mut self, player: &Player, current_time: i64) -> bool {
+        let Ok(mut conn) = self.db.get() else {
+            return false;
+        };
+        let steamid = player.steamid;
+        let id = steamid.to_u64() as i64;
+        let Ok(rows) = queries::get_active_comments_for_account(&mut conn, id) else {
+            return false;
+        };
+        let comments: Vec<_> = rows
+            .into_iter()
+            .map(|comment| SteamProfileComment {
+                name: comment.writer_name,
+                avatar_thumb: comment.writer_avatar_thumb,
+                steamid: SteamID::from_u64(comment.writer_steam_id as u64),
+                comment: comment.comment,
+            })
+            .collect();
+        let recent = queries::get_account_by_steam_id(&mut conn, id)
+            .ok()
+            .flatten()
+            .and_then(|account| account.comments_fetched)
+            .is_some_and(|timestamp| current_time - timestamp <= DB_CACHE_TTL_COMMENTS_SECONDS);
+        // Refresh comments cached before author thumbnails were available.
+        let missing_avatars = comments
+            .iter()
+            .any(|comment| comment.avatar_thumb.is_empty());
+        let fresh = DB_CACHE_TTL_COMMENTS_SECONDS > 0 && recent && !missing_avatars;
+        if fresh {
+            log::info!("Using cached comments from database for {}", player.name);
+            self.send(SteamApiMsg::ProfileComments(steamid, comments));
+        } else if !comments.is_empty() && !missing_avatars {
+            log::info!(
+                "Sending outdated cached comments for {}, will refresh",
+                player.name
+            );
+            self.send(SteamApiMsg::ProfileComments(steamid, comments));
+        }
+        fresh
+    }
+
+    fn fetch_live_comments(&mut self, player: &Player) {
+        let steamid = player.steamid;
+        log::info!("Fetching profile comments for {}", player.name);
+        let Some(comments) = get_steam_profile_comments(steamid.to_u64()) else {
+            log::info!("Error fetching comments for {}", steamid.to_u64());
+            // Mark as empty to avoid another live request for this player.
+            self.send(SteamApiMsg::ProfileComments(steamid, Vec::new()));
+            return;
+        };
+        self.send(SteamApiMsg::ProfileComments(steamid, comments.clone()));
+        self.save_comments(steamid, &comments);
+    }
+
+    fn save_comments(&self, steamid: SteamID, comments: &[SteamProfileComment]) {
+        let Ok(mut conn) = self.db.get() else {
+            return;
+        };
+        let id = steamid.to_u64() as i64;
+        let current_time = Timestamp::now().as_second();
+        for comment in comments {
+            let new_comment = NewComment {
+                steam_id: id,
+                writer_steam_id: comment.steamid.to_u64() as i64,
+                writer_name: comment.name.clone(),
+                writer_avatar_thumb: comment.avatar_thumb.clone(),
+                comment: comment.comment.clone(),
+                created_date: current_time,
+                deleted_date: None,
+            };
+            if let Err(error) =
+                self.persisted(steamid, queries::insert_comment(&mut conn, new_comment))
+            {
+                log::debug!("Comment already exists or error: {error}");
+            }
+        }
+
+        if let Err(error) = self.persisted(
+            steamid,
+            queries::update_account_comments_fetched(&mut conn, id, current_time),
+        ) {
+            log::error!(
+                "Failed to update comments_fetched for {}: {error}",
+                steamid.to_u64()
+            );
+        }
+    }
+}
+
+fn load_cached_friend_ids(
+    conn: &mut SqliteConnection,
+    steamid: SteamID,
+) -> QueryResult<HashSet<SteamID>> {
+    let id = steamid.to_u64() as i64;
+    let friends = queries::get_friendships(conn, id, false)?
+        .into_iter()
+        .map(|friendship| {
+            let friend_id = if friendship.steam_id == id {
+                friendship.friend_steam_id
+            } else {
+                friendship.steam_id
+            };
+            SteamID::from_u64(friend_id as u64)
+        })
+        .collect();
+    Ok(friends)
 }
 
 #[cfg(test)]
@@ -1033,5 +980,80 @@ mod profile_tests {
             matches!(events.try_recv().unwrap(), ProfileEvent::FetchStatus(value, FetchStatus::Failed) if value == id)
         );
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn cached_friends_include_reverse_relationships_even_when_stale() {
+        let app = test_app();
+        let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        let friend = SteamID::from_u64(steamid.to_u64() + 1);
+        seed_account(&app, steamid, "Profile");
+        {
+            let mut conn = app.db.get().unwrap();
+            queries::upsert_friendship(
+                &mut conn,
+                NewFriendship {
+                    steam_id: friend.to_u64() as i64,
+                    friend_steam_id: steamid.to_u64() as i64,
+                    friend_name: "Profile".into(),
+                    friend_date: 100,
+                    unfriend_date: None,
+                },
+            )
+            .unwrap();
+            queries::update_account_friends_fetched(&mut conn, steamid.to_u64() as i64, 100)
+                .unwrap();
+        }
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        let player = Player {
+            steamid,
+            ..Default::default()
+        };
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
+        let expiry = 100 + DB_CACHE_TTL_FRIENDLIST_SECONDS;
+
+        assert!(worker.send_cached_friends(&player, expiry));
+        assert!(!worker.send_cached_friends(&player, expiry + 1));
+        for _ in 0..2 {
+            assert!(
+                matches!(messages.try_recv().unwrap(), SteamApiMsg::FriendsList(id, friends)
+                if id == steamid && friends == HashSet::from([friend]))
+            );
+        }
+    }
+
+    #[test]
+    fn missing_comment_avatars_trigger_refresh_even_with_a_fresh_timestamp() {
+        let app = test_app();
+        let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        seed_account(&app, steamid, "Profile");
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        let player = Player {
+            steamid,
+            ..Default::default()
+        };
+        {
+            let mut conn = app.db.get().unwrap();
+            queries::update_account_comments_fetched(&mut conn, steamid.to_u64() as i64, 100)
+                .unwrap();
+        }
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
+        assert!(worker.send_cached_comments(&player, 100));
+        assert!(
+            matches!(messages.try_recv().unwrap(), SteamApiMsg::ProfileComments(id, comments)
+            if id == steamid && comments.is_empty())
+        );
+
+        worker.save_comments(
+            steamid,
+            &[SteamProfileComment {
+                steamid,
+                name: "Profile".into(),
+                avatar_thumb: String::new(),
+                comment: "An older cached comment".into(),
+            }],
+        );
+        assert!(!worker.send_cached_comments(&player, Timestamp::now().as_second()));
+        assert!(messages.try_recv().is_err());
     }
 }

@@ -1,5 +1,9 @@
 use crate::models::app_settings::{TranslationMode, TranslationModel};
-use std::{collections::HashMap, fs, fs::File};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use candle_core::{DType, Device, Tensor};
@@ -34,13 +38,31 @@ impl DecoderContext {
     }
 }
 
+struct Vocabulary {
+    ids: HashMap<String, u32>,
+    pieces: Vec<String>,
+}
+
+impl Vocabulary {
+    fn load(path: &Path, vocab_size: usize) -> Result<Self> {
+        let ids: HashMap<String, u32> = serde_json::from_reader(File::open(path)?)?;
+        let mut pieces = vec![String::new(); vocab_size];
+        for (piece, &id) in &ids {
+            let entry = pieces
+                .get_mut(id as usize)
+                .context("Invalid token ID in vocab.json")?;
+            *entry = piece.clone();
+        }
+        Ok(Self { ids, pieces })
+    }
+}
+
 pub(super) struct Translator {
     model: MTModel,
     config: Config,
     source: SentencePieceProcessor,
     target: SentencePieceProcessor,
-    vocab: HashMap<String, u32>,
-    pieces: Vec<String>,
+    vocabulary: Vocabulary,
 }
 
 impl Translator {
@@ -67,33 +89,21 @@ impl Translator {
                 .send()
                 .with_context(|| format!("Could not download {filename} for {owner}/{name}"))
         };
+        Self::load_checkpoint(download)
+    }
 
+    fn load_checkpoint(download: impl Fn(&str) -> Result<PathBuf>) -> Result<Self> {
         let config: Config = serde_json::from_reader(File::open(download("config.json")?)?)?;
-        let vocab: HashMap<String, u32> =
-            serde_json::from_reader(File::open(download("vocab.json")?)?)?;
-        let mut pieces = vec![String::new(); config.vocab_size];
-        for (piece, &id) in &vocab {
-            let entry = pieces
-                .get_mut(id as usize)
-                .context("Invalid token ID in vocab.json")?;
-            *entry = piece.clone();
-        }
-
+        let vocabulary = Vocabulary::load(&download("vocab.json")?, config.vocab_size)?;
         let source = SentencePieceProcessor::open(download("source.spm")?)?;
         let target = SentencePieceProcessor::open(download("target.spm")?)?;
-        let weights = VarBuilder::from_buffered_safetensors(
-            fs::read(download("model.safetensors")?)?,
-            DType::F32,
-            &Device::Cpu,
-        )?;
-        let model = MTModel::new(&config, weights)?;
+        let model = load_marian_model(&config, &download("model.safetensors")?)?;
         Ok(Self {
             model,
             config,
             source,
             target,
-            vocab,
-            pieces,
+            vocabulary,
         })
     }
 
@@ -122,7 +132,8 @@ impl Translator {
 
     fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let unknown_id = *self
-            .vocab
+            .vocabulary
+            .ids
             .get("<unk>")
             .context("Missing <unk> in vocab.json")?;
         // SentencePiece segments the text. Marian's shared vocabulary provides the model IDs.
@@ -130,7 +141,13 @@ impl Translator {
             .source
             .encode(text)?
             .iter()
-            .map(|piece| self.vocab.get(piece).copied().unwrap_or(unknown_id))
+            .map(|piece| {
+                self.vocabulary
+                    .ids
+                    .get(piece)
+                    .copied()
+                    .unwrap_or(unknown_id)
+            })
             .collect();
         source_ids.push(self.config.eos_token_id);
         ensure!(
@@ -155,7 +172,7 @@ impl Translator {
         };
         let translation: Vec<_> = tokens
             .iter()
-            .map(|&token| self.pieces[token as usize].as_str())
+            .map(|&token| self.vocabulary.pieces[token as usize].as_str())
             .collect();
         Ok(self.target.decode(&translation)?.trim().to_string())
     }
@@ -241,4 +258,10 @@ impl Translator {
         best.map(|(_, tokens)| tokens)
             .context("Translation reached the OPUS-MT length limit")
     }
+}
+
+fn load_marian_model(config: &Config, weights_path: &Path) -> Result<MTModel> {
+    let weights =
+        VarBuilder::from_buffered_safetensors(fs::read(weights_path)?, DType::F32, &Device::Cpu)?;
+    Ok(MTModel::new(config, weights)?)
 }
