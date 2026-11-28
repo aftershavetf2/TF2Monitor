@@ -320,66 +320,84 @@ fn parse(bytes: &[u8]) -> Result<MarkingsSnapshot> {
 
 fn migrate(conn: &mut SqliteConnection, legacy: &Path) -> Result<MarkingsSnapshot> {
     conn.transaction::<_, Box<dyn std::error::Error>, _>(|conn| {
-        let mut players = BTreeMap::<u64, PlayerMarking>::new();
-        if table_exists(conn, "player_flags")? {
-            let flags = player_flags::table
-                .left_join(account::table)
-                .select((
-                    player_flags::steam_id,
-                    player_flags::flag_type,
-                    player_flags::last_seen,
-                    account::name.nullable(),
-                ))
-                .load::<(i64, String, i64, Option<String>)>(conn)?;
-            for (id, flag, time, name) in flags {
-                let flag = match flag.as_str() {
-                    "Cheater" => PlayerAttribute::Cheater,
-                    "Bot" => PlayerAttribute::Bot,
-                    "Suspicious" => PlayerAttribute::Suspicious,
-                    "Toxic" | "Racist" => PlayerAttribute::Toxic,
-                    "Exploiter" => PlayerAttribute::Exploiter,
-                    "Cool" => PlayerAttribute::Cool,
-                    _ => {
-                        return Err(
-                            format!("Unknown legacy marking {flag} for SteamID {id}.").into()
-                        );
-                    }
-                };
-                legacy_entry(&mut players, id)?.merge(PlayerMarking {
-                    flags: vec![flag],
-                    last_seen: Some(PlayerLastSeen {
-                        player_name: name,
-                        time,
-                    }),
-                    ..Default::default()
-                });
-            }
-        }
-        if table_exists(conn, "player_notes")? {
-            for (id, note) in player_notes::table
-                .select((player_notes::steam_id, player_notes::note))
-                .load::<(i64, String)>(conn)?
-            {
-                legacy_entry(&mut players, id)?.note = note;
-            }
-        }
-
-        // Once imported into SQLite, playerlist.json was only an export and could be stale.
-        let already_imported = table_exists(conn, "player_markings_metadata")?
-            && select(sql::<Bool>(
-                "EXISTS(SELECT 1 FROM player_markings_metadata WHERE id = 1)",
-            ))
-            .get_result::<bool>(conn)?;
-        if !already_imported {
-            match fs::read(legacy) {
-                Ok(bytes) => merge_legacy_list(&mut players, &bytes)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let mut players = MarkingsSnapshot::new();
+        load_legacy_flags(conn, &mut players)?;
+        load_legacy_notes(conn, &mut players)?;
+        load_legacy_player_list(conn, legacy, &mut players)?;
         players.retain(|_, marking| !marking.is_empty());
         Ok(players)
     })
+}
+
+fn load_legacy_flags(conn: &mut SqliteConnection, players: &mut MarkingsSnapshot) -> Result<()> {
+    if !table_exists(conn, "player_flags")? {
+        return Ok(());
+    }
+    let flags = player_flags::table
+        .left_join(account::table)
+        .select((
+            player_flags::steam_id,
+            player_flags::flag_type,
+            player_flags::last_seen,
+            account::name.nullable(),
+        ))
+        .load::<(i64, String, i64, Option<String>)>(conn)?;
+    for (id, flag, time, name) in flags {
+        let flag = match flag.as_str() {
+            "Cheater" => PlayerAttribute::Cheater,
+            "Bot" => PlayerAttribute::Bot,
+            "Suspicious" => PlayerAttribute::Suspicious,
+            "Toxic" | "Racist" => PlayerAttribute::Toxic,
+            "Exploiter" => PlayerAttribute::Exploiter,
+            "Cool" => PlayerAttribute::Cool,
+            _ => {
+                return Err(format!("Unknown legacy marking {flag} for SteamID {id}.").into());
+            }
+        };
+        legacy_entry(players, id)?.merge(PlayerMarking {
+            flags: vec![flag],
+            last_seen: Some(PlayerLastSeen {
+                player_name: name,
+                time,
+            }),
+            ..Default::default()
+        });
+    }
+    Ok(())
+}
+
+fn load_legacy_notes(conn: &mut SqliteConnection, players: &mut MarkingsSnapshot) -> Result<()> {
+    if table_exists(conn, "player_notes")? {
+        for (id, note) in player_notes::table
+            .select((player_notes::steam_id, player_notes::note))
+            .load::<(i64, String)>(conn)?
+        {
+            legacy_entry(players, id)?.note = note;
+        }
+    }
+    Ok(())
+}
+
+fn load_legacy_player_list(
+    conn: &mut SqliteConnection,
+    legacy: &Path,
+    players: &mut MarkingsSnapshot,
+) -> Result<()> {
+    // Once imported into SQLite, playerlist.json was only an export and could be stale.
+    let already_imported = table_exists(conn, "player_markings_metadata")?
+        && select(sql::<Bool>(
+            "EXISTS(SELECT 1 FROM player_markings_metadata WHERE id = 1)",
+        ))
+        .get_result::<bool>(conn)?;
+    if already_imported {
+        return Ok(());
+    }
+
+    match fs::read(legacy) {
+        Ok(bytes) => merge_legacy_list(players, &bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn table_exists(conn: &mut SqliteConnection, name: &str) -> QueryResult<bool> {

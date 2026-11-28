@@ -1,6 +1,9 @@
 //! Persistent player information, independent of membership of a game server.
 use crate::{
-    db::{entities::Game, queries, schema},
+    db::{
+        entities::{Account, Game},
+        queries, schema,
+    },
     models::steamid::SteamID,
     tf2::{
         lobby::{Player, PlayerSteamInfo, Tf2PlayMinutes},
@@ -28,86 +31,11 @@ impl PlayerProfile {
         conn.transaction(|conn| {
             let id = steamid.to_u64() as i64;
             let account = queries::get_account_by_steam_id(conn, id)?;
-            let steam_info =
-                account
-                    .as_ref()
-                    .filter(|a| a.last_updated > 0)
-                    .map(|a| PlayerSteamInfo {
-                        steamid,
-                        public_profile: a.public_profile,
-                        avatar_thumb: a.avatar_thumb_url.clone(),
-                        avatar_full: a.avatar_full_url.clone(),
-                        account_age: a
-                            .created_date
-                            .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok()),
-                    });
-            let friendships = queries::get_friendships(conn, id, false)?;
-            let friends = if account
-                .as_ref()
-                .is_some_and(|a| a.friends_fetched.is_some())
-                || !friendships.is_empty()
-            {
-                Some(
-                    friendships
-                        .into_iter()
-                        .map(|f| {
-                            SteamID::from_u64(if f.steam_id == id {
-                                f.friend_steam_id
-                            } else {
-                                f.steam_id
-                            } as u64)
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            let playtime = match queries::get_playtime(conn, id, Game::Tf2)? {
-                Some(p) => p.play_minutes.map_or(Tf2PlayMinutes::Unknown, |m| {
-                    Tf2PlayMinutes::PlayMinutes(m.max(0) as u32)
-                }),
-                None => Tf2PlayMinutes::Loading,
-            };
-            let bans = schema::steam_bans::table
-                .find(id)
-                .select((
-                    schema::steam_bans::community_banned,
-                    schema::steam_bans::vac_banned,
-                    schema::steam_bans::number_of_vac_bans,
-                    schema::steam_bans::days_since_last_ban,
-                    schema::steam_bans::number_of_game_bans,
-                ))
-                .first::<(bool, bool, i32, i32, i32)>(conn)
-                .optional()?
-                .map(
-                    |(community_banned, vac_banned, vac, days, games)| SteamPlayerBan {
-                        steamid,
-                        community_banned,
-                        vac_banned,
-                        number_of_vac_bans: vac as u32,
-                        days_since_last_ban: days as u32,
-                        number_of_game_bans: games as u32,
-                    },
-                );
-            let rows = queries::get_active_comments_for_account(conn, id)?;
-            let comments = if account
-                .as_ref()
-                .is_some_and(|a| a.comments_fetched.is_some())
-                || !rows.is_empty()
-            {
-                Some(
-                    rows.into_iter()
-                        .map(|c| SteamProfileComment {
-                            steamid: SteamID::from_u64(c.writer_steam_id as u64),
-                            name: c.writer_name,
-                            avatar_thumb: c.writer_avatar_thumb,
-                            comment: c.comment,
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            let steam_info = cached_steam_info(account.as_ref(), steamid);
+            let friends = load_friends(conn, id, account.as_ref())?;
+            let playtime = load_playtime(conn, id)?;
+            let bans = load_steam_bans(conn, steamid)?;
+            let comments = load_comments(conn, id, account.as_ref())?;
             Ok(Self {
                 steamid,
                 name: account.map_or_else(|| steamid.to_u64().to_string(), |a| a.name),
@@ -139,6 +67,102 @@ impl PlayerProfile {
             ..Default::default()
         }
     }
+}
+
+fn cached_steam_info(account: Option<&Account>, steamid: SteamID) -> Option<PlayerSteamInfo> {
+    account
+        .filter(|account| account.last_updated > 0)
+        .map(|account| PlayerSteamInfo {
+            steamid,
+            public_profile: account.public_profile,
+            avatar_thumb: account.avatar_thumb_url.clone(),
+            avatar_full: account.avatar_full_url.clone(),
+            account_age: account
+                .created_date
+                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok()),
+        })
+}
+
+fn load_friends(
+    conn: &mut SqliteConnection,
+    id: i64,
+    account: Option<&Account>,
+) -> QueryResult<Option<HashSet<SteamID>>> {
+    let friendships = queries::get_friendships(conn, id, false)?;
+    if friendships.is_empty() && !account.is_some_and(|account| account.friends_fetched.is_some()) {
+        return Ok(None);
+    }
+
+    let friends = friendships
+        .into_iter()
+        .map(|friendship| {
+            let friend_id = if friendship.steam_id == id {
+                friendship.friend_steam_id
+            } else {
+                friendship.steam_id
+            };
+            SteamID::from_u64(friend_id as u64)
+        })
+        .collect();
+    Ok(Some(friends))
+}
+
+fn load_playtime(conn: &mut SqliteConnection, id: i64) -> QueryResult<Tf2PlayMinutes> {
+    Ok(match queries::get_playtime(conn, id, Game::Tf2)? {
+        Some(p) => p.play_minutes.map_or(Tf2PlayMinutes::Unknown, |m| {
+            Tf2PlayMinutes::PlayMinutes(m.max(0) as u32)
+        }),
+        None => Tf2PlayMinutes::Loading,
+    })
+}
+
+fn load_steam_bans(
+    conn: &mut SqliteConnection,
+    steamid: SteamID,
+) -> QueryResult<Option<SteamPlayerBan>> {
+    Ok(schema::steam_bans::table
+        .find(steamid.to_u64() as i64)
+        .select((
+            schema::steam_bans::community_banned,
+            schema::steam_bans::vac_banned,
+            schema::steam_bans::number_of_vac_bans,
+            schema::steam_bans::days_since_last_ban,
+            schema::steam_bans::number_of_game_bans,
+        ))
+        .first::<(bool, bool, i32, i32, i32)>(conn)
+        .optional()?
+        .map(
+            |(community_banned, vac_banned, vac, days, games)| SteamPlayerBan {
+                steamid,
+                community_banned,
+                vac_banned,
+                number_of_vac_bans: vac as u32,
+                days_since_last_ban: days as u32,
+                number_of_game_bans: games as u32,
+            },
+        ))
+}
+
+fn load_comments(
+    conn: &mut SqliteConnection,
+    id: i64,
+    account: Option<&Account>,
+) -> QueryResult<Option<Vec<SteamProfileComment>>> {
+    let rows = queries::get_active_comments_for_account(conn, id)?;
+    if rows.is_empty() && !account.is_some_and(|account| account.comments_fetched.is_some()) {
+        return Ok(None);
+    }
+
+    let comments = rows
+        .into_iter()
+        .map(|comment| SteamProfileComment {
+            steamid: SteamID::from_u64(comment.writer_steam_id as u64),
+            name: comment.writer_name,
+            avatar_thumb: comment.writer_avatar_thumb,
+            comment: comment.comment,
+        })
+        .collect();
+    Ok(Some(comments))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

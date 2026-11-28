@@ -9,6 +9,8 @@
 //! tf_projectile_*.cpp and tf_weapon_jar.cpp implementations.
 //! Shared identifiers include all eligible classes, not a guessed single class.
 
+use std::{collections::HashMap, sync::LazyLock};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlayerClass {
     Scout,
@@ -30,303 +32,375 @@ pub enum PlayerClass {
 /// The table retains candidate sets so ambiguous identifiers cannot be mistaken
 /// for class-specific ones.
 pub fn weapon_class(weapon: &str) -> Option<PlayerClass> {
-    use PlayerClass::*;
-
     // Entity weapon names use the same identifiers with this prefix. Keep
     // projectile and wearable names intact: they need their own candidate sets.
     let weapon = weapon.strip_prefix("tf_weapon_").unwrap_or(weapon);
 
-    let candidates: &[PlayerClass] = match weapon {
-        "ai_flamethrower"
-        | "annihilator"
-        | "armageddon"
-        | "axtinguisher"
-        | "back_scratcher"
-        | "backburner"
-        | "breakable_sign"
-        | "deflect_arrow"
-        | "deflect_ball"
-        | "deflect_flare"
-        | "deflect_flare_detonator"
-        | "deflect_huntsman_flyingburn"
-        | "deflect_promode"
-        | "deflect_rocket"
-        | "deflect_sticky"
-        | "degreaser"
-        | "detonator"
-        | "dragons_fury"
-        | "dragons_fury_bonus"
-        | "fireaxe"
-        | "flamethrower"
-        | "flaregun"
-        | "flaregun_revenge"
-        | "gas_blast"
-        | "hot_hand"
-        | "jar_gas"
-        | "lava_axe"
-        | "lollichop"
-        | "loose_cannon_reflect"
-        | "mailbox"
-        | "manmelter"
-        | "phlogistinator"
-        | "powerjack"
-        | "rainblower"
-        | "rescue_ranger_reflect"
-        | "rocketlauncher_fireball"
-        | "rocketpack"
-        | "scorch_shot"
-        | "shotgun_pyro"
-        | "slap"
-        | "sledgehammer"
-        | "taunt_pyro"
-        | "the_maul"
-        | "tf_projectile_balloffire"
-        | "tf_projectile_flare"
-        | "thirddegree" => &[Pyro],
-
-        "airstrike"
-        | "blackbox"
-        | "buff_item"
-        | "cow_mangler"
-        | "disciplinary_action"
-        | "dumpster_device"
-        | "liberty_launcher"
-        | "market_gardener"
-        | "particle_cannon"
-        | "pickaxe"
-        | "quake_rl"
-        | "raygun"
-        | "righteous_bison"
-        | "rocketlauncher"
-        | "rocketlauncher_airstrike"
-        | "rocketlauncher_directhit"
-        | "shotgun_soldier"
-        | "shovel"
-        | "taunt_soldier"
-        | "taunt_soldier_lumbricus"
-        | "tf_projectile_energy_ball"
-        | "tf_projectile_rocket"
-        | "unique_pickaxe"
-        | "unique_pickaxe_escape" => &[Soldier],
-
-        "ambassador" | "big_earner" | "black_rose" | "diamondback" | "enforcer"
-        | "eternal_reward" | "invis" | "knife" | "kunai" | "letranger" | "pda_spy" | "psapper"
-        | "recorder" | "revolver" | "samrevolver" | "sapper" | "sharp_dresser" | "snack_attack"
-        | "spy_cicle" | "taunt_spy" | "voodoo_pin" => &[Spy],
-
-        "amputator"
-        | "battleneedle"
-        | "blutsauger"
-        | "bonesaw"
-        | "crossbow"
-        | "crusaders_crossbow"
-        | "medigun"
-        | "proto_syringe"
-        | "solemn_vow"
-        | "syringegun_medic"
-        | "taunt_medic"
-        | "tf_projectile_healing_bolt"
-        | "tf_projectile_syringe"
-        | "ubersaw" => &[Medic],
-
-        "apocofists"
-        | "brass_beast"
-        | "bread_bite"
-        | "eviction_notice"
-        | "family_business"
-        | "fists"
-        | "gloves"
-        | "gloves_running_urgently"
-        | "holiday_punch"
-        | "iron_curtain"
-        | "long_heatmaker"
-        | "lunchbox"
-        | "minigun"
-        | "natascha"
-        | "shotgun_hwg"
-        | "steel_fists"
-        | "taunt_heavy"
-        | "tomislav"
-        | "warrior_spirit" => &[Heavy],
-
-        "atomizer"
-        | "back_scatter"
-        | "bat"
-        | "bat_fish"
-        | "bat_giftwrap"
-        | "bat_wood"
-        | "batsaber"
-        | "boston_basher"
-        | "candy_cane"
-        | "cleaver"
-        | "force_a_nature"
-        | "guillotine"
-        | "handgun_scout_primary"
-        | "handgun_scout_secondary"
-        | "holymackerel"
-        | "jar_milk"
-        | "lava_bat"
-        | "lunchbox_drink"
-        | "pep_brawler_blaster"
-        | "pep_brawlerblaster"
-        | "pep_pistol"
-        | "pistol_scout"
-        | "sandman"
-        | "scattergun"
-        | "scout_sword"
-        | "shortstop"
-        | "soda_popper"
-        | "taunt_scout"
-        | "tf_projectile_cleaver"
-        | "tf_projectile_jar_milk"
-        | "the_winger"
-        | "unarmed_combat"
-        | "warfan"
-        | "wrap_assassin" => &[Scout],
-
-        "awper_hand"
-        | "bazaar_bargain"
-        | "bushwacka"
-        | "charged_smg"
-        | "club"
-        | "compound_bow"
-        | "huntsman"
-        | "jar"
-        | "machina"
-        | "player_penetration"
-        | "pro_rifle"
-        | "pro_smg"
-        | "shahanshah"
-        | "shooting_star"
-        | "smg"
-        | "sniperrifle"
-        | "sniperrifle_classic"
-        | "sniperrifle_decap"
-        | "sydney_sleeper"
-        | "taunt_sniper"
-        | "tf_projectile_jar"
-        | "the_classic"
-        | "tribalkukri" => &[Sniper],
-
-        "battleaxe"
-        | "bottle"
-        | "cannon"
-        | "claidheamohmor"
-        | "demoshield"
-        | "grenadelauncher"
-        | "headtaker"
-        | "iron_bomber"
-        | "loch_n_load"
-        | "loose_cannon"
-        | "loose_cannon_explosion"
-        | "loose_cannon_impact"
-        | "nessieclub"
-        | "persian_persuader"
-        | "pipebomblauncher"
-        | "quickiebomb_launcher"
-        | "scotland_shard"
-        | "splendid_screen"
-        | "stickbomb"
-        | "sticky_resistance"
-        | "stickybomb_defender"
-        | "sword"
-        | "taunt_demoman"
-        | "tf_projectile_pipe"
-        | "tf_projectile_pipe_remote"
-        | "tf_wearable_demoshield"
-        | "tide_turner"
-        | "ullapool_caber"
-        | "ullapool_caber_explosion" => &[Demoman],
-
-        "drg_pomson"
-        | "eureka_effect"
-        | "frontier_justice"
-        | "frontier_kill"
-        | "giger_counter"
-        | "laser_pointer"
-        | "mechanical_arm"
-        | "obj_minisentry"
-        | "obj_sentrygun"
-        | "obj_sentrygun2"
-        | "obj_sentrygun3"
-        | "pda_engineer_build"
-        | "pda_engineer_destroy"
-        | "pomson"
-        | "rescue_ranger"
-        | "robot_arm"
-        | "robot_arm_blender_kill"
-        | "robot_arm_combo_kill"
-        | "robot_arm_kill"
-        | "sentry_revenge"
-        | "short_circuit"
-        | "shotgun_building_rescue"
-        | "shotgun_primary"
-        | "southern_comfort_kill"
-        | "southern_hospitality"
-        | "taunt_guitar_kill"
-        | "taunt_guitar_riff_kill"
-        | "telefrag"
-        | "tf_projectile_sentryrocket"
-        | "widowmaker"
-        | "wrangler_kill"
-        | "wrench"
-        | "wrench_golden"
-        | "wrench_jag" => &[Engineer],
-
-        "builder" => &[Engineer, Spy],
-
-        // Rescue Ranger repair bolts also use the arrow entity. Energy rings
-        // are shared by the Righteous Bison and Pomson 6000.
-        "tf_projectile_arrow" => &[Sniper, Engineer],
-        "tf_projectile_energy_ring" => &[Soldier, Engineer],
-
-        "demokatana" | "katana" | "paintrain" | "parachute" => &[Soldier, Demoman],
-
-        "maxgun" | "pistol" | "the_capper" => &[Scout, Engineer],
-
-        "reserve_shooter" => &[Soldier, Pyro],
-
-        "panic_attack" | "shotgun" => &[Soldier, Pyro, Heavy, Engineer],
-
-        "crossing_guard"
-        | "freedom_staff"
-        | "fryingpan"
-        | "ham_shank"
-        | "memory_maker"
-        | "nonnonviolent_protest"
-        | "skullbat" => &[Scout, Soldier, Pyro, Demoman, Heavy, Medic, Sniper],
-
-        "necro_smasher" => &[
-            Scout, Soldier, Pyro, Demoman, Heavy, Engineer, Medic, Sniper,
-        ],
-
-        "golden_fryingpan"
-        | "grappling_hook"
-        | "grapplinghook"
-        | "passtime_gun"
-        | "prinny_machete"
-        | "saxxy"
-        | "spellbook"
-        | "spellbook_athletic"
-        | "spellbook_bats"
-        | "spellbook_blastjump"
-        | "spellbook_boss"
-        | "spellbook_fireball"
-        | "spellbook_lightning"
-        | "spellbook_meteor"
-        | "spellbook_mirv"
-        | "spellbook_skeleton"
-        | "spellbook_teleport"
-        | "tf_projectile_grapplinghook" => &[
-            Scout, Soldier, Pyro, Demoman, Heavy, Engineer, Medic, Sniper, Spy,
-        ],
-        _ => &[],
-    };
-    match candidates {
-        [class] => Some(*class),
+    match WEAPON_CLASSES.get(weapon) {
+        Some([class]) => Some(*class),
         _ => None,
     }
 }
+
+static WEAPON_CLASSES: LazyLock<HashMap<&str, &[PlayerClass]>> = LazyLock::new(|| {
+    use PlayerClass::*;
+
+    // Group console aliases by the set of classes that can use the weapon.
+    const GROUPS: &[(&[PlayerClass], &[&str])] = &[
+        (
+            &[Pyro],
+            &[
+                "ai_flamethrower",
+                "annihilator",
+                "armageddon",
+                "axtinguisher",
+                "back_scratcher",
+                "backburner",
+                "breakable_sign",
+                "deflect_arrow",
+                "deflect_ball",
+                "deflect_flare",
+                "deflect_flare_detonator",
+                "deflect_huntsman_flyingburn",
+                "deflect_promode",
+                "deflect_rocket",
+                "deflect_sticky",
+                "degreaser",
+                "detonator",
+                "dragons_fury",
+                "dragons_fury_bonus",
+                "fireaxe",
+                "flamethrower",
+                "flaregun",
+                "flaregun_revenge",
+                "gas_blast",
+                "hot_hand",
+                "jar_gas",
+                "lava_axe",
+                "lollichop",
+                "loose_cannon_reflect",
+                "mailbox",
+                "manmelter",
+                "phlogistinator",
+                "powerjack",
+                "rainblower",
+                "rescue_ranger_reflect",
+                "rocketlauncher_fireball",
+                "rocketpack",
+                "scorch_shot",
+                "shotgun_pyro",
+                "slap",
+                "sledgehammer",
+                "taunt_pyro",
+                "the_maul",
+                "tf_projectile_balloffire",
+                "tf_projectile_flare",
+                "thirddegree",
+            ],
+        ),
+        (
+            &[Soldier],
+            &[
+                "airstrike",
+                "blackbox",
+                "buff_item",
+                "cow_mangler",
+                "disciplinary_action",
+                "dumpster_device",
+                "liberty_launcher",
+                "market_gardener",
+                "particle_cannon",
+                "pickaxe",
+                "quake_rl",
+                "raygun",
+                "righteous_bison",
+                "rocketlauncher",
+                "rocketlauncher_airstrike",
+                "rocketlauncher_directhit",
+                "shotgun_soldier",
+                "shovel",
+                "taunt_soldier",
+                "taunt_soldier_lumbricus",
+                "tf_projectile_energy_ball",
+                "tf_projectile_rocket",
+                "unique_pickaxe",
+                "unique_pickaxe_escape",
+            ],
+        ),
+        (
+            &[Spy],
+            &[
+                "ambassador",
+                "big_earner",
+                "black_rose",
+                "diamondback",
+                "enforcer",
+                "eternal_reward",
+                "invis",
+                "knife",
+                "kunai",
+                "letranger",
+                "pda_spy",
+                "psapper",
+                "recorder",
+                "revolver",
+                "samrevolver",
+                "sapper",
+                "sharp_dresser",
+                "snack_attack",
+                "spy_cicle",
+                "taunt_spy",
+                "voodoo_pin",
+            ],
+        ),
+        (
+            &[Medic],
+            &[
+                "amputator",
+                "battleneedle",
+                "blutsauger",
+                "bonesaw",
+                "crossbow",
+                "crusaders_crossbow",
+                "medigun",
+                "proto_syringe",
+                "solemn_vow",
+                "syringegun_medic",
+                "taunt_medic",
+                "tf_projectile_healing_bolt",
+                "tf_projectile_syringe",
+                "ubersaw",
+            ],
+        ),
+        (
+            &[Heavy],
+            &[
+                "apocofists",
+                "brass_beast",
+                "bread_bite",
+                "eviction_notice",
+                "family_business",
+                "fists",
+                "gloves",
+                "gloves_running_urgently",
+                "holiday_punch",
+                "iron_curtain",
+                "long_heatmaker",
+                "lunchbox",
+                "minigun",
+                "natascha",
+                "shotgun_hwg",
+                "steel_fists",
+                "taunt_heavy",
+                "tomislav",
+                "warrior_spirit",
+            ],
+        ),
+        (
+            &[Scout],
+            &[
+                "atomizer",
+                "back_scatter",
+                "bat",
+                "bat_fish",
+                "bat_giftwrap",
+                "bat_wood",
+                "batsaber",
+                "boston_basher",
+                "candy_cane",
+                "cleaver",
+                "force_a_nature",
+                "guillotine",
+                "handgun_scout_primary",
+                "handgun_scout_secondary",
+                "holymackerel",
+                "jar_milk",
+                "lava_bat",
+                "lunchbox_drink",
+                "pep_brawler_blaster",
+                "pep_brawlerblaster",
+                "pep_pistol",
+                "pistol_scout",
+                "sandman",
+                "scattergun",
+                "scout_sword",
+                "shortstop",
+                "soda_popper",
+                "taunt_scout",
+                "tf_projectile_cleaver",
+                "tf_projectile_jar_milk",
+                "the_winger",
+                "unarmed_combat",
+                "warfan",
+                "wrap_assassin",
+            ],
+        ),
+        (
+            &[Sniper],
+            &[
+                "awper_hand",
+                "bazaar_bargain",
+                "bushwacka",
+                "charged_smg",
+                "club",
+                "compound_bow",
+                "huntsman",
+                "jar",
+                "machina",
+                "player_penetration",
+                "pro_rifle",
+                "pro_smg",
+                "shahanshah",
+                "shooting_star",
+                "smg",
+                "sniperrifle",
+                "sniperrifle_classic",
+                "sniperrifle_decap",
+                "sydney_sleeper",
+                "taunt_sniper",
+                "tf_projectile_jar",
+                "the_classic",
+                "tribalkukri",
+            ],
+        ),
+        (
+            &[Demoman],
+            &[
+                "battleaxe",
+                "bottle",
+                "cannon",
+                "claidheamohmor",
+                "demoshield",
+                "grenadelauncher",
+                "headtaker",
+                "iron_bomber",
+                "loch_n_load",
+                "loose_cannon",
+                "loose_cannon_explosion",
+                "loose_cannon_impact",
+                "nessieclub",
+                "persian_persuader",
+                "pipebomblauncher",
+                "quickiebomb_launcher",
+                "scotland_shard",
+                "splendid_screen",
+                "stickbomb",
+                "sticky_resistance",
+                "stickybomb_defender",
+                "sword",
+                "taunt_demoman",
+                "tf_projectile_pipe",
+                "tf_projectile_pipe_remote",
+                "tf_wearable_demoshield",
+                "tide_turner",
+                "ullapool_caber",
+                "ullapool_caber_explosion",
+            ],
+        ),
+        (
+            &[Engineer],
+            &[
+                "drg_pomson",
+                "eureka_effect",
+                "frontier_justice",
+                "frontier_kill",
+                "giger_counter",
+                "laser_pointer",
+                "mechanical_arm",
+                "obj_minisentry",
+                "obj_sentrygun",
+                "obj_sentrygun2",
+                "obj_sentrygun3",
+                "pda_engineer_build",
+                "pda_engineer_destroy",
+                "pomson",
+                "rescue_ranger",
+                "robot_arm",
+                "robot_arm_blender_kill",
+                "robot_arm_combo_kill",
+                "robot_arm_kill",
+                "sentry_revenge",
+                "short_circuit",
+                "shotgun_building_rescue",
+                "shotgun_primary",
+                "southern_comfort_kill",
+                "southern_hospitality",
+                "taunt_guitar_kill",
+                "taunt_guitar_riff_kill",
+                "telefrag",
+                "tf_projectile_sentryrocket",
+                "widowmaker",
+                "wrangler_kill",
+                "wrench",
+                "wrench_golden",
+                "wrench_jag",
+            ],
+        ),
+        (&[Engineer, Spy], &["builder"]),
+        // Rescue Ranger repair bolts also use the arrow entity. Energy rings
+        // are shared by the Righteous Bison and Pomson 6000.
+        (&[Sniper, Engineer], &["tf_projectile_arrow"]),
+        (&[Soldier, Engineer], &["tf_projectile_energy_ring"]),
+        (
+            &[Soldier, Demoman],
+            &["demokatana", "katana", "paintrain", "parachute"],
+        ),
+        (&[Scout, Engineer], &["maxgun", "pistol", "the_capper"]),
+        (&[Soldier, Pyro], &["reserve_shooter"]),
+        (
+            &[Soldier, Pyro, Heavy, Engineer],
+            &["panic_attack", "shotgun"],
+        ),
+        (
+            &[Scout, Soldier, Pyro, Demoman, Heavy, Medic, Sniper],
+            &[
+                "crossing_guard",
+                "freedom_staff",
+                "fryingpan",
+                "ham_shank",
+                "memory_maker",
+                "nonnonviolent_protest",
+                "skullbat",
+            ],
+        ),
+        (
+            &[
+                Scout, Soldier, Pyro, Demoman, Heavy, Engineer, Medic, Sniper,
+            ],
+            &["necro_smasher"],
+        ),
+        (
+            &[
+                Scout, Soldier, Pyro, Demoman, Heavy, Engineer, Medic, Sniper, Spy,
+            ],
+            &[
+                "golden_fryingpan",
+                "grappling_hook",
+                "grapplinghook",
+                "passtime_gun",
+                "prinny_machete",
+                "saxxy",
+                "spellbook",
+                "spellbook_athletic",
+                "spellbook_bats",
+                "spellbook_blastjump",
+                "spellbook_boss",
+                "spellbook_fireball",
+                "spellbook_lightning",
+                "spellbook_meteor",
+                "spellbook_mirv",
+                "spellbook_skeleton",
+                "spellbook_teleport",
+                "tf_projectile_grapplinghook",
+            ],
+        ),
+    ];
+
+    GROUPS
+        .iter()
+        .flat_map(|&(classes, aliases)| aliases.iter().map(move |&alias| (alias, classes)))
+        .collect()
+});
 
 #[cfg(test)]
 mod tests {

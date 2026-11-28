@@ -107,6 +107,25 @@ fn players_have_friend(lobby: &Lobby, player: &Player) -> bool {
 }
 
 impl OverviewState {
+    fn sync_layout(
+        &mut self,
+        players: &[&Player],
+        edges: Vec<(usize, usize)>,
+        lobby_id: &str,
+        card_width: f32,
+        fit_requested: bool,
+    ) {
+        let size_changed = self.card_size.x != card_width;
+        self.card_size.x = card_width;
+        self.sync(players, edges, lobby_id);
+        if size_changed {
+            self.restart_layout();
+        }
+        if (fit_requested || size_changed) && !players.is_empty() {
+            self.fit();
+        }
+    }
+
     fn sync(&mut self, players: &[&Player], edges: Vec<(usize, usize)>, lobby_id: &str) {
         if self.lobby_id != lobby_id {
             *self = Self {
@@ -433,15 +452,13 @@ pub fn show(app_win: &mut AppWin, ui: &mut Ui) {
         .map(|player| required_card_width(ui, player, lists))
         .fold(CARD_SIZE.x, f32::max);
     let state = &mut app_win.overview;
-    let size_changed = state.card_size.x != card_width;
-    state.card_size.x = card_width;
-    state.sync(&players, edges, &app_win.lobby.lobby_id);
-    if size_changed {
-        state.restart_layout();
-    }
-    if (fit_requested || size_changed) && !players.is_empty() {
-        state.fit();
-    }
+    state.sync_layout(
+        &players,
+        edges,
+        &app_win.lobby.lobby_id,
+        card_width,
+        fit_requested,
+    );
     // The scene is a sublayer above this UI, so its nodes cover the help text.
     paint_canvas_help(ui, ui.available_rect_before_wrap());
     if players.is_empty() {
@@ -455,35 +472,42 @@ pub fn show(app_win: &mut AppWin, ui: &mut Ui) {
         return;
     }
 
-    let mut selected = None;
-    let mut open_details = None;
-    let mut dragged = None;
+    let interaction = show_scene(ui, state, &players, lists, app_win.selected_player);
+    let dt = ui
+        .input(|input| input.stable_dt)
+        .clamp(1.0 / 240.0, 1.0 / 30.0);
+    if state.advance_layout(dt, interaction.dragged) {
+        ui.ctx().request_repaint();
+    }
+    if let Some(steamid) = interaction.selected {
+        app_win.set_selected_player(steamid);
+    }
+    if let Some(steamid) = interaction.open_details {
+        app_win.open_player_details_window(steamid);
+    }
+}
+
+#[derive(Default)]
+struct SceneInteraction {
+    selected: Option<SteamID>,
+    open_details: Option<SteamID>,
+    dragged: Option<usize>,
+}
+
+fn show_scene(
+    ui: &mut Ui,
+    state: &mut OverviewState,
+    players: &[&Player],
+    lists: &PlayerLists,
+    selected_player: Option<SteamID>,
+) -> SceneInteraction {
+    let mut interaction = SceneInteraction::default();
     let mut view = state.view;
     egui::Scene::new()
         .scroll_zooms(true)
         .zoom_range(0.05..=2.0)
         .show(ui, &mut view, |ui| {
-            let painter = ui.painter().clone();
-            let edge_stroke = Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.65));
-            for &(a, b) in &state.edges {
-                let start = card_edge(
-                    state.nodes[a].position,
-                    state.nodes[b].position,
-                    state.card_size,
-                );
-                let end = card_edge(
-                    state.nodes[b].position,
-                    state.nodes[a].position,
-                    state.card_size,
-                );
-                let delta = end - start;
-                if delta.dot(state.nodes[b].position - state.nodes[a].position) > 0.0 {
-                    // Steam friendship is mutual: show arrowheads at both ends.
-                    painter.line_segment([start, end], edge_stroke);
-                    arrowhead(&painter, start, -delta.normalized(), edge_stroke);
-                    arrowhead(&painter, end, delta.normalized(), edge_stroke);
-                }
-            }
+            paint_connections(ui, state);
             for (index, player) in players.iter().enumerate() {
                 let node = &mut state.nodes[index];
                 let rect = Rect::from_center_size(node.position, state.card_size);
@@ -495,69 +519,99 @@ pub fn show(app_win: &mut AppWin, ui: &mut Ui) {
                 );
                 if response.dragged() {
                     node.position += response.drag_delta();
-                    dragged = Some(index);
+                    interaction.dragged = Some(index);
                 }
                 if response.clicked() {
-                    selected = Some(player.steamid);
+                    interaction.selected = Some(player.steamid);
                 }
                 if response.double_clicked() {
-                    open_details = Some(player.steamid);
+                    interaction.open_details = Some(player.steamid);
                 }
                 response
                     .clone()
                     .on_hover_text(format!("{}\nClick for details · drag to move", player.name));
-                let border = match player.team {
-                    Team::Blue => colors::TEAM_BLU_COLOR,
-                    Team::Red => colors::TEAM_RED_COLOR,
-                    Team::Spec => Color32::LIGHT_GRAY,
-                    Team::Unknown => colors::GRAY,
-                };
-                painter.rect(
+                paint_player_card(
+                    ui,
+                    player,
                     rect,
-                    6.0,
-                    theme::CONTROL,
-                    Stroke::new(2.5_f32, border),
-                    StrokeKind::Inside,
+                    lists,
+                    selected_player == Some(player.steamid) || response.hovered(),
                 );
-                if app_win.selected_player == Some(player.steamid) || response.hovered() {
-                    painter.rect_stroke(
-                        rect.expand(3.0),
-                        8.0,
-                        Stroke::new(1.0_f32, theme::TEXT),
-                        StrokeKind::Outside,
-                    );
-                }
-                let avatar = Rect::from_min_size(rect.min + vec2(8.0, 9.0), Vec2::splat(36.0));
-                if let Some(info) = &player.steam_info {
-                    egui::Image::new(&info.avatar_thumb)
-                        .corner_radius(3.0)
-                        .paint_at(ui, avatar);
-                } else {
-                    painter.rect_filled(avatar, 3.0, theme::PANEL);
-                    painter.text(
-                        avatar.center(),
-                        Align2::CENTER_CENTER,
-                        "?",
-                        FontId::proportional(18.0),
-                        theme::TEXT,
-                    );
-                }
-                paint_player_label(ui, player, rect, lists);
             }
         });
     state.view = view;
-    let dt = ui
-        .input(|input| input.stable_dt)
-        .clamp(1.0 / 240.0, 1.0 / 30.0);
-    if state.advance_layout(dt, dragged) {
-        ui.ctx().request_repaint();
+    interaction
+}
+
+fn paint_connections(ui: &Ui, state: &OverviewState) {
+    let painter = ui.painter();
+    let edge_stroke = Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.65));
+    for &(a, b) in &state.edges {
+        let start = card_edge(
+            state.nodes[a].position,
+            state.nodes[b].position,
+            state.card_size,
+        );
+        let end = card_edge(
+            state.nodes[b].position,
+            state.nodes[a].position,
+            state.card_size,
+        );
+        let delta = end - start;
+        if delta.dot(state.nodes[b].position - state.nodes[a].position) > 0.0 {
+            // Steam friendship is mutual: show arrowheads at both ends.
+            painter.line_segment([start, end], edge_stroke);
+            arrowhead(painter, start, -delta.normalized(), edge_stroke);
+            arrowhead(painter, end, delta.normalized(), edge_stroke);
+        }
     }
-    if let Some(steamid) = selected {
-        app_win.set_selected_player(steamid);
+}
+
+fn paint_player_card(
+    ui: &mut Ui,
+    player: &Player,
+    rect: Rect,
+    lists: &PlayerLists,
+    highlighted: bool,
+) {
+    let painter = ui.painter();
+    let border = match player.team {
+        Team::Blue => colors::TEAM_BLU_COLOR,
+        Team::Red => colors::TEAM_RED_COLOR,
+        Team::Spec => Color32::LIGHT_GRAY,
+        Team::Unknown => colors::GRAY,
+    };
+    painter.rect(
+        rect,
+        6.0,
+        theme::CONTROL,
+        Stroke::new(2.5_f32, border),
+        StrokeKind::Inside,
+    );
+    if highlighted {
+        painter.rect_stroke(
+            rect.expand(3.0),
+            8.0,
+            Stroke::new(1.0_f32, theme::TEXT),
+            StrokeKind::Outside,
+        );
     }
-    if let Some(steamid) = open_details {
-        app_win.open_player_details_window(steamid);
+    let avatar = Rect::from_min_size(rect.min + vec2(8.0, 9.0), Vec2::splat(36.0));
+    if let Some(info) = &player.steam_info {
+        egui::Image::new(&info.avatar_thumb)
+            .corner_radius(3.0)
+            .paint_at(ui, avatar);
+    } else {
+        painter.rect_filled(avatar, 3.0, theme::PANEL);
+        painter.text(
+            avatar.center(),
+            Align2::CENTER_CENTER,
+            "?",
+            FontId::proportional(18.0),
+            theme::TEXT,
+        );
     }
+    paint_player_label(ui, player, rect, lists);
 }
 
 fn paint_canvas_help(ui: &Ui, canvas: Rect) {

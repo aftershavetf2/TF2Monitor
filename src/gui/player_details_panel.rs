@@ -3,8 +3,8 @@ use super::{
     playtime::add_playtime,
 };
 use crate::{
-    models::{AppWin, steamid::SteamID},
-    tf2::lobby::{Player, PlayerKill},
+    models::{AppWin, player_profile::FetchStatus, steamid::SteamID},
+    tf2::lobby::{Player, PlayerKill, Tf2PlayMinutes},
 };
 use eframe::egui::{self, Image, OpenUrl, ScrollArea, Ui, Vec2};
 
@@ -85,68 +85,17 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
         .cloned()
         .or_else(|| live.and_then(|p| p.reputation.clone()));
     let player = &display;
-    let status = app_win.profile_status.get(&steamid);
-    let loading =
-        status.is_none() || status == Some(&crate::models::player_profile::FetchStatus::Loading);
-    let missing = if loading {
-        "Loading…"
-    } else if status == Some(&crate::models::player_profile::FetchStatus::Failed) {
-        "Could not fetch data"
-    } else {
-        "Not available"
+    let (loading, missing) = match app_win.profile_status.get(&steamid) {
+        None | Some(FetchStatus::Loading) => (true, "Loading…"),
+        Some(FetchStatus::Failed) => (false, "Could not fetch data"),
+        Some(FetchStatus::Ready | FetchStatus::Unavailable) => (false, "Not available"),
     };
     if let Some(live) = live {
         add_player_kick_buttons(app_win, live, ui);
     }
     ui.add_space(8.0);
 
-    ui.horizontal(|ui| {
-        if player.steam_info.is_some() {
-            add_player_avatar(player, ui);
-        } else {
-            ui.label(missing);
-        }
-
-        ui.vertical(|ui| {
-            ui.heading(player.name.as_str());
-
-            if let Some(steam_info) = &player.steam_info {
-                if steam_info.public_profile {
-                    ui.label("Public profile");
-                } else {
-                    ui.label("Private profile");
-                }
-
-                ui.label(format!(
-                    "Account created: {}",
-                    steam_info.get_account_created()
-                ));
-            }
-
-            ui.label(format!("SteamID64: {}", player.steamid.to_u64()));
-            ui.label(format!("SteamID32: {}", player.steamid.to_steam_id32()));
-
-            if player.tf2_play_minutes == crate::tf2::lobby::Tf2PlayMinutes::Loading && !loading {
-                ui.label(format!("TF2 playtime: {missing}"));
-            } else {
-                add_playtime(ui, player);
-            }
-
-            if let Some(friends) = &player.friends {
-                ui.label(format!("{} friends", friends.len()));
-            } else {
-                ui.label(format!("Friends: {missing}"));
-            }
-
-            if let Some(reason) = player.has_steam_bans() {
-                ui.label(reason);
-            } else if player.steam_bans.is_none() {
-                ui.label(format!("Steam bans: {missing}"));
-            } else {
-                ui.label("No Steam bans");
-            }
-        });
-    });
+    add_profile_summary(player, ui, loading, missing);
 
     ui.label("");
 
@@ -171,18 +120,7 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
 
     ui.label("");
 
-    if let Some(session) = app_win
-        .match_snapshots
-        .get(&steamid)
-        .filter(|s| s.session_id == app_win.lobby.session_id)
-    {
-        if live.is_none() {
-            ui.heading("Last seen in this session");
-        }
-        add_player_kills(&session.kills_with, ui);
-    } else {
-        ui.label("Not on the current server");
-    }
+    add_session_activity(app_win, ui, steamid, live.is_some());
 
     ui.label("");
 
@@ -191,6 +129,71 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
         ui.label(missing);
     } else {
         add_profile_comments(player, ui);
+    }
+}
+
+fn add_profile_summary(player: &Player, ui: &mut Ui, loading: bool, missing: &str) {
+    ui.horizontal(|ui| {
+        if let Some(steam_info) = &player.steam_info {
+            add_player_avatar(ui, &steam_info.avatar_full);
+        } else {
+            ui.label(missing);
+        }
+
+        ui.vertical(|ui| {
+            ui.heading(player.name.as_str());
+
+            if let Some(steam_info) = &player.steam_info {
+                ui.label(if steam_info.public_profile {
+                    "Public profile"
+                } else {
+                    "Private profile"
+                });
+
+                ui.label(format!(
+                    "Account created: {}",
+                    steam_info.get_account_created()
+                ));
+            }
+
+            ui.label(format!("SteamID64: {}", player.steamid.to_u64()));
+            ui.label(format!("SteamID32: {}", player.steamid.to_steam_id32()));
+
+            if player.tf2_play_minutes == Tf2PlayMinutes::Loading && !loading {
+                ui.label(format!("TF2 playtime: {missing}"));
+            } else {
+                add_playtime(ui, player);
+            }
+
+            if let Some(friends) = &player.friends {
+                ui.label(format!("{} friends", friends.len()));
+            } else {
+                ui.label(format!("Friends: {missing}"));
+            }
+
+            if let Some(reason) = player.has_steam_bans() {
+                ui.label(reason);
+            } else if player.steam_bans.is_none() {
+                ui.label(format!("Steam bans: {missing}"));
+            } else {
+                ui.label("No Steam bans");
+            }
+        });
+    });
+}
+
+fn add_session_activity(app_win: &AppWin, ui: &mut Ui, steamid: SteamID, is_live: bool) {
+    if let Some(session) = app_win
+        .match_snapshots
+        .get(&steamid)
+        .filter(|s| s.session_id == app_win.lobby.session_id)
+    {
+        if !is_live {
+            ui.heading("Last seen in this session");
+        }
+        add_player_kills(&session.kills_with, ui);
+    } else {
+        ui.label("Not on the current server");
     }
 }
 
@@ -209,16 +212,11 @@ fn player_window_title(app_win: &AppWin, steamid: SteamID) -> String {
     format!("Player Details - {name}")
 }
 
-fn add_player_avatar(player: &Player, ui: &mut Ui) {
-    if let Some(steam_info) = &player.steam_info {
-        let image = Image::from_uri(&steam_info.avatar_full)
-            .fit_to_exact_size(Vec2::new(100.0, 100.0))
-            .corner_radius(3.0);
-
-        super::theme::image(ui, image);
-    } else {
-        ui.label("Loading...");
-    }
+fn add_player_avatar(ui: &mut Ui, avatar_url: &str) {
+    let image = Image::from_uri(avatar_url)
+        .fit_to_exact_size(Vec2::new(100.0, 100.0))
+        .corner_radius(3.0);
+    super::theme::image(ui, image);
 }
 
 fn add_player_kills(kills_with: &[PlayerKill], ui: &mut Ui) {
