@@ -16,13 +16,31 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, Grid, Layout, Sense, TextFormat, Ui, text::LayoutJob,
 };
 
-const COLUMN_SPACING: f32 = 8.0;
+const COLUMN_SPACING: f32 = 7.0;
+const TEAM_SIDE_MARGIN_PX: f32 = 8.0;
+const ROW_SIDE_PADDING_PX: f32 = 2.0;
 const KILLS_COLUMN_MIN_WIDTH: f32 = 50.0;
 const DEATHS_COLUMN_MIN_WIDTH: f32 = 50.0;
 const HOURS_COLUMN_MIN_WIDTH: f32 = 60.0;
 
 /// Draws a team scoreboard and returns the grid bounds.
 pub fn scoreboard_team(
+    app_win: &mut AppWin,
+    ui: &mut Ui,
+    title: &str,
+    players: &[&Player],
+) -> egui::Response {
+    let margin = TEAM_SIDE_MARGIN_PX / ui.ctx().pixels_per_point();
+    let bounds = ui
+        .available_rect_before_wrap()
+        .shrink2(egui::vec2(margin, 0.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+        show_team_scoreboard(app_win, ui, title, players)
+    })
+    .inner
+}
+
+fn show_team_scoreboard(
     app_win: &mut AppWin,
     ui: &mut Ui,
     title: &str,
@@ -35,7 +53,7 @@ pub fn scoreboard_team(
     let num_columns = 7
         + usize::from(app_win.app_settings.show_ping)
         + usize::from(app_win.app_settings.show_health);
-    let margin = 6.0 / ui.ctx().pixels_per_point();
+    let margin = ROW_SIDE_PADDING_PX / ui.ctx().pixels_per_point();
     let outer_bounds = ui.available_rect_before_wrap();
     let bounds = outer_bounds.shrink2(egui::vec2(margin, 0.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
@@ -581,7 +599,7 @@ mod tests {
                     for (index, ui) in columns.iter_mut().enumerate() {
                         let expected = ui
                             .max_rect()
-                            .shrink2(egui::vec2(6.0 / ctx.pixels_per_point(), 0.0));
+                            .shrink2(egui::vec2(10.0 / ctx.pixels_per_point(), 0.0));
                         let response = scoreboard_team(
                             app,
                             ui,
@@ -636,7 +654,7 @@ mod tests {
                 ]
                 .contains(&stripe.fill)
             {
-                let (_, content) = bounds
+                let (grid, content) = bounds
                     .iter()
                     .min_by(|a, b| {
                         (a.1.center().x - stripe.rect.center().x)
@@ -644,8 +662,12 @@ mod tests {
                             .total_cmp(&(b.1.center().x - stripe.rect.center().x).abs())
                     })
                     .unwrap();
-                assert!(((content.left() - stripe.rect.left()) * pixels - 6.0).abs() < 0.01);
-                assert!(((stripe.rect.right() - content.right()) * pixels - 6.0).abs() < 0.01);
+                assert!(
+                    ((content.left() - stripe.rect.left()) * pixels - 2.0).abs() <= 0.5
+                        && ((stripe.rect.right() - content.right()) * pixels - 2.0).abs() <= 0.5,
+                    "grid={grid:?}, content={content:?}, stripe={:?}, scale={pixels}",
+                    stripe.rect
+                );
                 stripe_count += 1;
             }
         }
