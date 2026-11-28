@@ -15,11 +15,22 @@ const CARD_SIZE: Vec2 = vec2(280.0, 54.0);
 const AVOIDANCE_BUDGET: usize = 8192;
 const NODE_REPULSION_RANGE: f32 = 160.0;
 const NODE_REPULSION_STRENGTH: f32 = 600.0;
+const CENTER_PULL: f32 = 0.12;
+const SETTLING_LIMIT: f32 = 2.0;
+const SETTLED_SPEED: f32 = 3.0;
+const SETTLED_FRAMES: u8 = 8;
+const MIN_MOVEMENT_SPEED: f32 = 0.3;
 
 struct Node {
     steamid: SteamID,
     position: Pos2,
     velocity: Vec2,
+}
+
+#[derive(Default)]
+struct Settling {
+    elapsed: f32,
+    quiet_frames: u8,
 }
 
 pub struct OverviewState {
@@ -30,6 +41,7 @@ pub struct OverviewState {
     view: Rect,
     lobby_id: String,
     avoidance_cursor: usize,
+    settling: Option<Settling>,
 }
 
 impl Default for OverviewState {
@@ -42,6 +54,7 @@ impl Default for OverviewState {
             view: Rect::NOTHING,
             lobby_id: String::new(),
             avoidance_cursor: 0,
+            settling: None,
         }
     }
 }
@@ -145,6 +158,7 @@ impl OverviewState {
             self.step(1.0 / 60.0, None);
         }
         self.fit();
+        self.restart_layout();
     }
 
     fn fit(&mut self) {
@@ -157,40 +171,43 @@ impl OverviewState {
             .expand(60.0);
     }
 
-    fn step(&mut self, dt: f32, dragged: Option<usize>) -> bool {
+    fn restart_layout(&mut self) {
+        self.settling = Some(Settling::default());
+    }
+
+    fn advance_layout(&mut self, dt: f32, dragged: Option<usize>) -> bool {
+        if dragged.is_some() {
+            self.restart_layout();
+        }
+        let Some(mut settling) = self.settling.take() else {
+            return false;
+        };
+        let speed = self.step(dt, dragged);
+        if dragged.is_none() {
+            settling.elapsed += dt;
+            if speed <= SETTLED_SPEED {
+                settling.quiet_frames += 1;
+            } else {
+                settling.quiet_frames = 0;
+            }
+        }
+        if settling.elapsed >= SETTLING_LIMIT || settling.quiet_frames >= SETTLED_FRAMES {
+            for node in &mut self.nodes {
+                node.velocity = Vec2::ZERO;
+            }
+        } else {
+            self.settling = Some(settling);
+        }
+        // The scene was drawn before this step, so paint its final positions too.
+        self.settling.is_some() || speed > MIN_MOVEMENT_SPEED
+    }
+
+    fn step(&mut self, dt: f32, dragged: Option<usize>) -> f32 {
         let mut forces = vec![Vec2::ZERO; self.nodes.len()];
         for a in 0..self.nodes.len() {
             for b in a + 1..self.nodes.len() {
                 let delta = self.nodes[b].position - self.nodes[a].position;
-                let distance = delta.length().max(1.0);
-                let direction = if delta.length_sq() < 0.01 {
-                    vec2(1.0, 0.5).normalized()
-                } else {
-                    delta / distance
-                };
-                let mut force = direction * (1_500_000.0 / distance.powi(2)).min(1800.0);
-                // Extra repulsion independent of springs. Measure from card
-                // edges so wide cards also have breathing room. Fade to zero
-                // smoothly instead of pushing distant groups further apart.
-                let gap = (delta.abs() - self.card_size).max(Vec2::ZERO);
-                let strength = (1.0 - gap.length() / NODE_REPULSION_RANGE)
-                    .clamp(0.0, 1.0)
-                    .powi(2);
-                let outward = if gap.length_sq() > 0.01 {
-                    vec2(gap.x * delta.x.signum(), gap.y * delta.y.signum()).normalized()
-                } else {
-                    direction
-                };
-                force += outward * NODE_REPULSION_STRENGTH * strength;
-                // Keep the rectangular player cards apart, even in dense groups.
-                let overlap = self.card_size + Vec2::splat(22.0) - delta.abs();
-                if overlap.x > 0.0 && overlap.y > 0.0 {
-                    force += if overlap.x < overlap.y {
-                        vec2(if delta.x >= 0.0 { 1.0 } else { -1.0 }, 0.0) * overlap.x * 80.0
-                    } else {
-                        vec2(0.0, if delta.y >= 0.0 { 1.0 } else { -1.0 }) * overlap.y * 80.0
-                    };
-                }
+                let force = card_repulsion(delta, self.card_size);
                 forces[a] -= force;
                 forces[b] += force;
             }
@@ -209,25 +226,27 @@ impl OverviewState {
             *force += penalty * (600.0 / penalty.length().max(600.0));
         }
         self.avoidance_cursor = self.avoidance_cursor.wrapping_add(AVOIDANCE_BUDGET);
-        let mut moving = false;
+        let damping = (-6.0 * dt).exp();
+        let mut max_speed: f32 = 0.0;
         for (index, node) in self.nodes.iter_mut().enumerate() {
             if dragged == Some(index) {
                 node.velocity = Vec2::ZERO;
                 continue;
             }
-            // A weak central pull keeps disconnected friend groups in one view.
-            forces[index] -= node.position.to_vec2() * 0.12;
-            node.velocity = (node.velocity + forces[index] * dt) * (-6.0 * dt).exp();
+            // Pull toward the graph origin independently of the camera.
+            forces[index] -= node.position.to_vec2() * CENTER_PULL;
+            node.velocity = (node.velocity + forces[index] * dt) * damping;
             let speed = node.velocity.length();
             if speed > 350.0 {
                 node.velocity *= 350.0 / speed;
             }
-            if node.velocity.length() > 0.3 {
+            let speed = speed.min(350.0);
+            if speed > MIN_MOVEMENT_SPEED {
                 node.position += node.velocity * dt;
-                moving = true;
             }
+            max_speed = max_speed.max(speed);
         }
-        moving
+        max_speed
     }
 
     fn add_avoidance_forces(&self, forces: &mut [Vec2]) {
@@ -319,6 +338,39 @@ impl OverviewState {
     }
 }
 
+fn card_repulsion(delta: Vec2, card_size: Vec2) -> Vec2 {
+    let gap = (delta.abs() - card_size).max(Vec2::ZERO);
+    let gap_distance = gap.length();
+    if gap_distance >= NODE_REPULSION_RANGE {
+        return Vec2::ZERO;
+    }
+    let distance = delta.length().max(1.0);
+    let direction = if delta.length_sq() < 0.01 {
+        vec2(1.0, 0.5).normalized()
+    } else {
+        delta / distance
+    };
+    let outward = if gap_distance > 0.1 {
+        vec2(gap.x * delta.x.signum(), gap.y * delta.y.signum()).normalized()
+    } else {
+        direction
+    };
+    let strength = (1.0 - gap_distance / NODE_REPULSION_RANGE).powi(2);
+    let mut force = (direction * (1_500_000.0 / distance.powi(2)).min(1800.0)
+        + outward * NODE_REPULSION_STRENGTH)
+        * strength;
+    // Keep the rectangular player cards apart, even in dense groups.
+    let overlap = card_size + Vec2::splat(22.0) - delta.abs();
+    if overlap.x > 0.0 && overlap.y > 0.0 {
+        force += if overlap.x < overlap.y {
+            vec2(if delta.x >= 0.0 { 1.0 } else { -1.0 }, 0.0) * overlap.x * 80.0
+        } else {
+            vec2(0.0, if delta.y >= 0.0 { 1.0 } else { -1.0 }) * overlap.y * 80.0
+        };
+    }
+    force
+}
+
 fn segment_rect_interval(start: Pos2, end: Pos2, rect: Rect) -> Option<(f32, f32)> {
     let delta = end - start;
     let mut entry = 0.0_f32;
@@ -384,6 +436,9 @@ pub fn show(app_win: &mut AppWin, ui: &mut Ui) {
     let size_changed = state.card_size.x != card_width;
     state.card_size.x = card_width;
     state.sync(&players, edges, &app_win.lobby.lobby_id);
+    if size_changed {
+        state.restart_layout();
+    }
     if (fit_requested || size_changed) && !players.is_empty() {
         state.fit();
     }
@@ -494,7 +549,7 @@ pub fn show(app_win: &mut AppWin, ui: &mut Ui) {
     let dt = ui
         .input(|input| input.stable_dt)
         .clamp(1.0 / 240.0, 1.0 / 30.0);
-    if state.step(dt, dragged) || dragged.is_some() {
+    if state.advance_layout(dt, dragged) {
         ui.ctx().request_repaint();
     }
     if let Some(steamid) = selected {
@@ -917,9 +972,10 @@ mod tests {
             .collect();
         let mut state = OverviewState::default();
         state.sync(&refs, edges, "dense");
-        for _ in 0..1800 {
-            state.step(1.0 / 60.0, None);
+        for _ in 0..180 {
+            state.advance_layout(1.0 / 60.0, None);
         }
+        assert!(state.settling.is_none());
         for (a, node) in state.nodes.iter().enumerate() {
             assert!(node.position.is_finite());
             for other in &state.nodes[a + 1..] {
@@ -945,6 +1001,54 @@ mod tests {
             edges,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn card_repulsion_fades_to_zero_at_the_edge_gap_limit() {
+        let force_at_gap = |gap| card_repulsion(vec2(CARD_SIZE.x + gap, 0.0), CARD_SIZE);
+        let nearby = force_at_gap(30.0);
+        let near_limit = force_at_gap(NODE_REPULSION_RANGE - 1.0);
+        assert!(nearby.x > near_limit.x && near_limit.x > 0.0);
+        assert_eq!(force_at_gap(NODE_REPULSION_RANGE), Vec2::ZERO);
+        assert_eq!(force_at_gap(NODE_REPULSION_RANGE + 200.0), Vec2::ZERO);
+        assert!(force_at_gap(-10.0).x > nearby.x);
+    }
+
+    #[test]
+    fn layout_stops_after_consecutive_quiet_frames() {
+        let mut state = positioned_graph(&[Pos2::ZERO], vec![]);
+        state.restart_layout();
+        for _ in 1..SETTLED_FRAMES {
+            assert!(state.advance_layout(1.0 / 60.0, None));
+        }
+        assert!(!state.advance_layout(1.0 / 60.0, None));
+        assert!(state.settling.is_none());
+    }
+
+    #[test]
+    fn center_pull_stops_at_time_limit_and_resumes_after_a_drag() {
+        let mut state = positioned_graph(&[egui::pos2(600.0, 0.0)], vec![]);
+        let dt = 1.0 / 60.0;
+        state.restart_layout();
+        for _ in 0..((SETTLING_LIMIT / dt).ceil() as usize + 1) {
+            state.advance_layout(dt, None);
+        }
+        let settled = state.nodes[0].position;
+        assert!(settled.x < 600.0);
+        assert!(state.settling.is_none());
+
+        state.fit();
+        for _ in 0..60 {
+            assert!(!state.advance_layout(dt, None));
+        }
+        assert_eq!(state.nodes[0].position, settled);
+
+        state.nodes[0].position.x += 50.0;
+        let dragged_to = state.nodes[0].position;
+        assert!(state.advance_layout(dt, Some(0)));
+        assert_eq!(state.nodes[0].position, dragged_to);
+        assert!(state.advance_layout(dt, None));
+        assert!(state.nodes[0].position.x < dragged_to.x);
     }
 
     #[test]
