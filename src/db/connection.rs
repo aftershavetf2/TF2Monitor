@@ -1,3 +1,4 @@
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::r2d2::{self, ConnectionManager, CustomizeConnection, Pool};
 use diesel::result::Error;
@@ -186,22 +187,29 @@ fn remove_legacy_sourcebans(conn: &mut SqliteConnection) -> QueryResult<()> {
     Ok(())
 }
 
-/// Sets up the database schema by creating all necessary tables and indexes.
-///
-/// This function uses raw SQL to create tables based on entity definitions.
-/// It creates tables if they don't exist, ensuring the database schema matches
-/// the current entity definitions.
+/// Creates the database schema and upgrades tables from older installations.
 pub(crate) fn setup_schema(conn: &mut SqliteConnection) -> Result<(), Box<dyn std::error::Error>> {
-    diesel::sql_query(
+    create_tables(conn)?;
+    migrate_account_columns(conn)?;
+    migrate_comment_avatars(conn)?;
+
+    if let Err(error) = migrate_playtime_minutes(conn) {
+        log::error!("Playtime table migration failed: {error}");
+    }
+
+    create_indexes(conn)?;
+    log::info!("Database schema setup completed");
+    Ok(())
+}
+
+fn create_tables(conn: &mut SqliteConnection) -> QueryResult<()> {
+    // Steam bans can be stored before the corresponding account is cached.
+    conn.batch_execute(
         "CREATE TABLE IF NOT EXISTS manually_added_players (
             steam_id INTEGER PRIMARY KEY NOT NULL
-        )",
-    )
-    .execute(conn)?;
+         );
 
-    // Create account table
-    diesel::sql_query(
-        "CREATE TABLE IF NOT EXISTS account (
+         CREATE TABLE IF NOT EXISTS account (
             steam_id INTEGER PRIMARY KEY NOT NULL,
             name TEXT NOT NULL,
             created_date INTEGER,
@@ -212,10 +220,48 @@ pub(crate) fn setup_schema(conn: &mut SqliteConnection) -> Result<(), Box<dyn st
             friends_fetched INTEGER,
             comments_fetched INTEGER,
             playtimes_fetched INTEGER
-        )",
-    )
-    .execute(conn)?;
+         );
 
+         CREATE TABLE IF NOT EXISTS friendship (
+            steam_id INTEGER NOT NULL,
+            friend_steam_id INTEGER NOT NULL,
+            friend_name TEXT NOT NULL,
+            friend_date INTEGER NOT NULL,
+            unfriend_date INTEGER,
+            PRIMARY KEY (steam_id, friend_steam_id)
+         );
+
+         CREATE TABLE IF NOT EXISTS comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+            steam_id INTEGER NOT NULL,
+            writer_steam_id INTEGER NOT NULL,
+            writer_name TEXT NOT NULL,
+            comment TEXT NOT NULL,
+            created_date INTEGER NOT NULL,
+            deleted_date INTEGER
+         );
+
+         CREATE TABLE IF NOT EXISTS playtime (
+            steam_id INTEGER NOT NULL,
+            game TEXT NOT NULL,
+            play_minutes INTEGER,
+            last_updated INTEGER NOT NULL,
+            PRIMARY KEY (steam_id, game)
+         );
+
+         CREATE TABLE IF NOT EXISTS steam_bans (
+            steam_id INTEGER PRIMARY KEY NOT NULL,
+            community_banned INTEGER NOT NULL,
+            vac_banned INTEGER NOT NULL,
+            number_of_vac_bans INTEGER NOT NULL,
+            days_since_last_ban INTEGER NOT NULL,
+            number_of_game_bans INTEGER NOT NULL,
+            economy_ban TEXT NOT NULL
+         );",
+    )
+}
+
+fn migrate_account_columns(conn: &mut SqliteConnection) -> QueryResult<()> {
     // Add steam_bans_last_fetched column if it doesn't exist (for existing databases)
     diesel::sql_query("ALTER TABLE account ADD COLUMN steam_bans_last_fetched INTEGER")
         .execute(conn)
@@ -238,163 +284,58 @@ pub(crate) fn setup_schema(conn: &mut SqliteConnection) -> Result<(), Box<dyn st
             .execute(conn)?;
         }
         Ok::<(), diesel::result::Error>(())
-    })?;
+    })
+}
 
-    // Create friendship table
-    diesel::sql_query(
-        "CREATE TABLE IF NOT EXISTS friendship (
-            steam_id INTEGER NOT NULL,
-            friend_steam_id INTEGER NOT NULL,
-            friend_name TEXT NOT NULL,
-            friend_date INTEGER NOT NULL,
-            unfriend_date INTEGER,
-            PRIMARY KEY (steam_id, friend_steam_id)
-        )",
-    )
-    .execute(conn)?;
+/// SQLite requires a table rebuild to remove the NOT NULL constraint.
+fn migrate_playtime_minutes(conn: &mut SqliteConnection) -> QueryResult<()> {
+    #[derive(QueryableByName)]
+    struct ColumnInfo {
+        #[diesel(sql_type = diesel::sql_types::Integer, column_name = "notnull")]
+        notnull: i32,
+    }
 
-    // Create comments table
-    diesel::sql_query(
-        "CREATE TABLE IF NOT EXISTS comments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-            steam_id INTEGER NOT NULL,
-            writer_steam_id INTEGER NOT NULL,
-            writer_name TEXT NOT NULL,
-            comment TEXT NOT NULL,
-            created_date INTEGER NOT NULL,
-            deleted_date INTEGER
-        )",
-    )
-    .execute(conn)?;
-
-    migrate_comment_avatars(conn)?;
-
-    // Create playtime table
-    diesel::sql_query(
-        "CREATE TABLE IF NOT EXISTS playtime (
-            steam_id INTEGER NOT NULL,
-            game TEXT NOT NULL,
-            play_minutes INTEGER,
-            last_updated INTEGER NOT NULL,
-            PRIMARY KEY (steam_id, game)
-        )",
-    )
-    .execute(conn)?;
-
-    // Migrate existing playtime table to make play_minutes nullable
-    // SQLite doesn't support ALTER COLUMN, so we need to recreate the table if needed
-    // Check table schema using PRAGMA table_info and migrate if play_minutes is NOT NULL
-
-    let migration_result: Result<(), Box<dyn std::error::Error>> = (|| {
-        // Use PRAGMA to check if play_minutes column allows NULL
-        // In the result, 'notnull' will be 1 if NOT NULL, 0 if NULL allowed
-        #[derive(diesel::QueryableByName)]
-        struct ColumnInfo {
-            #[diesel(sql_type = diesel::sql_types::Integer)]
-            #[diesel(column_name = "notnull")]
-            notnull: i32,
-        }
-
-        let column_info: Result<ColumnInfo, _> = diesel::sql_query(
-            "SELECT * FROM pragma_table_info('playtime') WHERE name = 'play_minutes'",
+    conn.immediate_transaction(|conn| {
+        let column_info = diesel::sql_query(
+            "SELECT \"notnull\" FROM pragma_table_info('playtime') WHERE name = 'play_minutes'",
         )
-        .get_result(conn);
+        .get_result::<ColumnInfo>(conn);
 
-        // Check if column is NOT NULL (notnull=1)
-        let needs_migration = match &column_info {
-            Ok(info) => {
-                log::info!("PRAGMA check: play_minutes notnull={}", info.notnull);
-                info.notnull == 1
-            }
-            Err(e) => {
-                log::warn!("PRAGMA check failed: {}, assuming migration needed", e);
-                true // If we can't check, assume migration is needed
-            }
-        };
-
-        if !needs_migration {
-            log::info!("Playtime table already supports NULL play_minutes, no migration needed");
-            return Ok(());
+        match column_info {
+            Ok(info) if info.notnull == 0 => return Ok(()),
+            Ok(_) => {}
+            Err(error) => log::warn!("PRAGMA check failed: {error}, assuming migration needed"),
         }
 
-        // Migration needed - recreate the table
         log::info!("Migrating playtime table to support NULL play_minutes...");
-
-        // Create new table with correct schema
-        diesel::sql_query(
+        // Zero in the old schema represents unknown playtime.
+        conn.batch_execute(
             "CREATE TABLE playtime_new (
                 steam_id INTEGER NOT NULL,
                 game TEXT NOT NULL,
                 play_minutes INTEGER,
                 last_updated INTEGER NOT NULL,
                 PRIMARY KEY (steam_id, game)
-            )",
+             );
+             INSERT INTO playtime_new (steam_id, game, play_minutes, last_updated)
+             SELECT steam_id, game, NULLIF(play_minutes, 0), last_updated FROM playtime;
+             DROP TABLE playtime;
+             ALTER TABLE playtime_new RENAME TO playtime;",
         )
-        .execute(conn)?;
+    })
+}
 
-        // Copy data, converting 0 to NULL for unknown playtime
-        diesel::sql_query(
-            "INSERT INTO playtime_new (steam_id, game, play_minutes, last_updated)
-             SELECT steam_id, game, CASE WHEN play_minutes = 0 THEN NULL ELSE play_minutes END, last_updated
-             FROM playtime"
-        ).execute(conn)?;
-
-        // Swap tables
-        diesel::sql_query("DROP TABLE playtime").execute(conn)?;
-        diesel::sql_query("ALTER TABLE playtime_new RENAME TO playtime").execute(conn)?;
-
-        log::info!("Successfully migrated playtime table");
-        Ok(())
-    })();
-
-    if let Err(e) = migration_result {
-        log::error!("Playtime table migration failed: {}", e);
-    }
-
-    // Create steam_bans table
-    // Note: steam_id is NOT a foreign key - we want to store bans for players
-    // that may not yet exist in the account table
-    diesel::sql_query(
-        "CREATE TABLE IF NOT EXISTS steam_bans (
-            steam_id INTEGER PRIMARY KEY NOT NULL,
-            community_banned INTEGER NOT NULL,
-            vac_banned INTEGER NOT NULL,
-            number_of_vac_bans INTEGER NOT NULL,
-            days_since_last_ban INTEGER NOT NULL,
-            number_of_game_bans INTEGER NOT NULL,
-            economy_ban TEXT NOT NULL
-        )",
+fn create_indexes(conn: &mut SqliteConnection) -> QueryResult<()> {
+    conn.batch_execute(
+        "CREATE INDEX IF NOT EXISTS idx_friendship_steam_id ON friendship(steam_id);
+         CREATE INDEX IF NOT EXISTS idx_friendship_friend_steam_id ON friendship(friend_steam_id);
+         CREATE INDEX IF NOT EXISTS idx_comments_steam_id ON comments(steam_id);
+         CREATE INDEX IF NOT EXISTS idx_comments_writer_steam_id ON comments(writer_steam_id);
+         CREATE INDEX IF NOT EXISTS idx_comments_created_date ON comments(created_date);
+         CREATE INDEX IF NOT EXISTS idx_playtime_steam_id ON playtime(steam_id);
+         CREATE INDEX IF NOT EXISTS idx_playtime_game ON playtime(game);
+         CREATE INDEX IF NOT EXISTS idx_steam_bans_steam_id ON steam_bans(steam_id);",
     )
-    .execute(conn)?;
-
-    // Create indexes as specified in DATAMODEL.md
-    // Note: Primary keys are automatically indexed, so we only need to create additional indexes
-
-    diesel::sql_query("CREATE INDEX IF NOT EXISTS idx_friendship_steam_id ON friendship(steam_id)")
-        .execute(conn)?;
-    diesel::sql_query(
-        "CREATE INDEX IF NOT EXISTS idx_friendship_friend_steam_id ON friendship(friend_steam_id)",
-    )
-    .execute(conn)?;
-    diesel::sql_query("CREATE INDEX IF NOT EXISTS idx_comments_steam_id ON comments(steam_id)")
-        .execute(conn)?;
-    diesel::sql_query(
-        "CREATE INDEX IF NOT EXISTS idx_comments_writer_steam_id ON comments(writer_steam_id)",
-    )
-    .execute(conn)?;
-    diesel::sql_query(
-        "CREATE INDEX IF NOT EXISTS idx_comments_created_date ON comments(created_date)",
-    )
-    .execute(conn)?;
-    diesel::sql_query("CREATE INDEX IF NOT EXISTS idx_playtime_steam_id ON playtime(steam_id)")
-        .execute(conn)?;
-    diesel::sql_query("CREATE INDEX IF NOT EXISTS idx_playtime_game ON playtime(game)")
-        .execute(conn)?;
-    diesel::sql_query("CREATE INDEX IF NOT EXISTS idx_steam_bans_steam_id ON steam_bans(steam_id)")
-        .execute(conn)?;
-
-    log::info!("Database schema setup completed");
-    Ok(())
 }
 
 /// Add thumbnail storage without discarding comments from existing installations.
@@ -420,7 +361,7 @@ fn migrate_comment_avatars(conn: &mut SqliteConnection) -> QueryResult<()> {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
-    use diesel::{connection::SimpleConnection, dsl::sql, sql_types::Bool};
+    use diesel::{dsl::sql, sql_types::Bool};
 
     #[test]
     fn startup_retries_wal_setup_until_another_connection_releases_its_lock() {
@@ -453,6 +394,43 @@ mod startup_tests {
 
         drop(conn);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod playtime_migration_tests {
+    use super::*;
+    use crate::db::schema::playtime;
+
+    #[test]
+    fn setup_schema_migrates_legacy_playtime_and_can_run_again() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE playtime (
+                steam_id INTEGER NOT NULL,
+                game TEXT NOT NULL,
+                play_minutes INTEGER NOT NULL,
+                last_updated INTEGER NOT NULL,
+                PRIMARY KEY (steam_id, game)
+             );
+             INSERT INTO playtime VALUES (1, 'TF2', 0, 100), (2, 'TF2', 42, 200);",
+        )
+        .unwrap();
+
+        setup_schema(&mut conn).unwrap();
+        setup_schema(&mut conn).unwrap();
+
+        let rows = playtime::table
+            .order(playtime::steam_id)
+            .load::<(i64, String, Option<i64>, i64)>(&mut conn)
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "TF2".into(), None, 100),
+                (2, "TF2".into(), Some(42), 200)
+            ]
+        );
     }
 }
 
@@ -514,7 +492,6 @@ mod comment_avatar_tests {
 #[cfg(test)]
 mod legacy_sourcebans_tests {
     use super::*;
-    use diesel::connection::SimpleConnection;
 
     #[derive(Debug, PartialEq, QueryableByName)]
     struct Value {
