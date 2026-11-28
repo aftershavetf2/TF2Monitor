@@ -530,6 +530,9 @@ mod tests {
     }
 
     fn scoreboard_test_players() -> Vec<Player> {
+        let now = jiff::Timestamp::now();
+        let recent_account = now - jiff::SignedDuration::from_hours(30 * 24);
+        let older_account = now - jiff::SignedDuration::from_hours(3650 * 24);
         (0..12)
             .map(|index| Player {
                 name: format!("Player {index}"),
@@ -538,14 +541,16 @@ mod tests {
                 account_age: match index % 4 {
                     0 => crate::tf2::lobby::AccountAge::Unknown,
                     1 => crate::tf2::lobby::AccountAge::Private,
-                    2 => crate::tf2::lobby::AccountAge::Loaded(
-                        chrono::Local::now()
-                            - chrono::Duration::days(if index < 4 { 30 } else { 3650 }),
-                    ),
-                    _ => crate::tf2::lobby::AccountAge::Approx(
-                        chrono::Local::now()
-                            - chrono::Duration::days(if index < 4 { 30 } else { 3650 }),
-                    ),
+                    2 => crate::tf2::lobby::AccountAge::Loaded(if index < 4 {
+                        recent_account
+                    } else {
+                        older_account
+                    }),
+                    _ => crate::tf2::lobby::AccountAge::Approx(if index < 4 {
+                        recent_account
+                    } else {
+                        older_account
+                    }),
                 },
                 tf2_play_minutes: match index % 3 {
                     0 => crate::tf2::lobby::Tf2PlayMinutes::Unknown,

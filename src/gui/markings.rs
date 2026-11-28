@@ -3,6 +3,7 @@ use crate::{
     models::steamid::SteamID,
     tf2::lobby::{Player, player_attribute_description},
     tf2bd::{models::PlayerAttribute, player_lists::PlayerLists},
+    utils::utc_today,
 };
 use eframe::egui::{self, Color32, FontId, Response, Sense, TextStyle, Ui};
 
@@ -13,7 +14,7 @@ const BADGE_CORNER_RADIUS: f32 = 3.0;
 pub(super) fn add_sourceban_row(
     ui: &mut Ui,
     ban: &crate::reputation::SourceBan,
-    today: chrono::NaiveDate,
+    today: jiff::civil::Date,
     details_color: Color32,
 ) {
     let font = TextStyle::Body.resolve(ui.style());
@@ -103,7 +104,7 @@ pub(super) fn add_sourceban_badge(ui: &mut Ui, player: &Player) {
                 ui.label("Warning keyword found in ban history.");
                 ui.add_space(4.0);
             }
-            let today = chrono::Utc::now().date_naive();
+            let today = utc_today();
             for ban in &reputation.source_bans {
                 add_sourceban_row(ui, ban, today, super::theme::TEXT);
             }

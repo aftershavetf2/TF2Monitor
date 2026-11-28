@@ -18,7 +18,7 @@ pub struct TF2BDPlayerList {
 pub struct PlayerLastSeen {
     pub player_name: Option<String>,
 
-    /// Unix timestamp, use Local::now().timestamp() to get the current time
+    /// Unix timestamp in seconds.
     pub time: i64,
 }
 

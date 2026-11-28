@@ -1,6 +1,6 @@
-use chrono::Utc;
 use diesel::SqliteConnection;
 use flate2::read::GzDecoder;
+use jiff::Timestamp;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -134,7 +134,7 @@ fn update(
         .build()?;
     let (release, base, manifest) = release_manifest(&client)?;
     let imported = apply_manifest(conn, directory, control, &client, &base, &manifest)?;
-    storage::record_success(conn, Utc::now().timestamp(), &release)?;
+    storage::record_success(conn, Timestamp::now().as_second(), &release)?;
     Ok((release, imported))
 }
 
@@ -177,7 +177,7 @@ fn apply_manifest(
 
 pub fn run(mut conn: SqliteConnection, directory: std::path::PathBuf, control: Control) {
     loop {
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let state = match storage::state(&mut conn) {
             Ok(state) => state,
             Err(error) => {
@@ -435,7 +435,7 @@ mod tests {
         let directory = temp();
         let mut conn = storage::open(&directory.join("bans.sqlite")).unwrap();
         let control = Control::default();
-        storage::record_attempt(&mut conn, Utc::now().timestamp()).unwrap();
+        storage::record_attempt(&mut conn, Timestamp::now().as_second()).unwrap();
         let (release, imported) = update(&mut conn, &directory, &control).unwrap();
         assert!(imported > 0);
         assert!(storage::coverage(&mut conn).unwrap().is_some());

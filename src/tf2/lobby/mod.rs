@@ -10,8 +10,8 @@ use crate::{
     reputation::Reputation,
     tf2bd::models::{PlayerAttribute, PlayerInfo},
 };
-use chrono::{DateTime, Local};
 use friendships::Friendships;
+use jiff::{Timestamp, tz::TimeZone};
 use std::collections::HashSet;
 
 #[derive(Default, Debug, Clone)]
@@ -24,7 +24,7 @@ pub struct Lobby {
     pub chat: Vec<LobbyChat>,
     pub kill_feed: Vec<LobbyKill>,
     pub friendships: Friendships,
-    pub creation_date: DateTime<Local>,
+    pub creation_date: Timestamp,
 
     /// Players who no longer show up in the status command output
     /// or in tf_lobby_debug output. Players are kept in here for 1 minute.
@@ -62,14 +62,14 @@ pub enum AccountAge {
     Loading,
 
     /// Steam info has been loaded and the account age is known.
-    Loaded(DateTime<Local>),
+    Loaded(Timestamp),
 
     /// Steam info has been loaded but the profile is private.
     /// This will trigger an approximation of the account age.
     Private,
 
     /// Account age has been approximated
-    Approx(DateTime<Local>),
+    Approx(Timestamp),
 
     /// Unknown account age, due to private profile and failed approximation
     Unknown,
@@ -104,7 +104,7 @@ pub struct Player {
 
     /// The last time the player was seen in the
     /// status or tf_lobby_debug command output.
-    pub last_seen: DateTime<Local>,
+    pub last_seen: Timestamp,
     pub steam_info: Option<PlayerSteamInfo>,
     pub friends: Option<HashSet<SteamID>>,
     pub tf2_play_minutes: Tf2PlayMinutes,
@@ -143,7 +143,7 @@ pub struct PlayerSteamInfo {
     pub avatar_thumb: String,
     // pub avatarmedium: String,
     pub avatar_full: String,
-    pub account_age: Option<DateTime<Local>>,
+    pub account_age: Option<Timestamp>,
 }
 
 impl Player {
@@ -241,28 +241,30 @@ impl Player {
 
 impl PlayerSteamInfo {
     pub fn get_account_created(&self) -> String {
-        if self.account_age.is_none() {
+        let Some(account_age) = self.account_age else {
             return "Unknown".to_string();
-        }
+        };
 
-        let account_age = self.account_age.unwrap();
-
-        format!("{}", account_age.format("%Y-%m-%d"))
+        TimeZone::system()
+            .to_datetime(account_age)
+            .date()
+            .to_string()
     }
 }
 
 impl Lobby {
     pub fn new(self_steamid: SteamID) -> Self {
+        let now = Timestamp::now();
         Self {
             session_id: 0,
             g15_generation: 0,
-            lobby_id: Local::now().format("%Y-%m-%d").to_string(),
+            lobby_id: TimeZone::system().to_datetime(now).date().to_string(),
             self_steamid,
             players: Vec::new(),
             chat: Vec::new(),
             kill_feed: Vec::new(),
             friendships: Friendships::default(),
-            creation_date: Local::now(),
+            creation_date: now,
             recently_left_players: Vec::new(),
         }
     }

@@ -167,7 +167,7 @@ pub(crate) mod tests {
 
     #[test]
     fn active_expired_and_removed_bans_are_distinct() {
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let today = jiff::civil::date(2026, 11, 15);
         let mut ban = ban();
         ban.validate().unwrap();
         assert!(ban.active_on(today));

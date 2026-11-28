@@ -1,6 +1,6 @@
 use super::models::PlayerAttribute;
 use crate::models::steamid::{MIN_STEAMID64, SteamID};
-use chrono::Utc;
+use jiff::Timestamp;
 use reqwest::{Url, blocking::Client};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -516,13 +516,13 @@ impl PlayerLists {
             return;
         }
         self.next_auto_check = now + AUTO_CHECK_POLL_INTERVAL;
-        if let Err(error) = self.start_updates(true, Utc::now().timestamp()) {
+        if let Err(error) = self.start_updates(true, Timestamp::now().as_second()) {
             log::warn!("Could not start automatic TF2BD updates: {error}");
         }
     }
 
     pub fn update_all(&mut self) -> Result<(), String> {
-        self.start_updates(false, Utc::now().timestamp())
+        self.start_updates(false, Timestamp::now().as_second())
     }
 
     fn start_updates(&mut self, automatic: bool, now: i64) -> Result<(), String> {
@@ -567,7 +567,7 @@ impl PlayerLists {
             return Ok(false);
         }
         let mut settings = self.settings.clone();
-        settings.sources[index].last_checked_at = Some(Utc::now().timestamp());
+        settings.sources[index].last_checked_at = Some(Timestamp::now().as_second());
         self.save_settings(settings)?;
         self.lists[index].status = "Checking for update…".into();
         Ok(true)
@@ -688,7 +688,7 @@ impl PlayerLists {
             url,
             filename,
             enabled: true,
-            last_checked_at: Some(Utc::now().timestamp()),
+            last_checked_at: Some(Timestamp::now().as_second()),
         });
         if let Err(error) = self.save_settings(settings) {
             if let Err(cleanup) = fs::remove_file(&path) {
@@ -1033,7 +1033,7 @@ mod tests {
         wait_for_downloads(&mut lists);
         lists.set_enabled(1, false).unwrap();
         let mut settings = lists.settings.clone();
-        let last_checked = Utc::now().timestamp() - UPDATE_INTERVAL_SECONDS;
+        let last_checked = Timestamp::now().as_second() - UPDATE_INTERVAL_SECONDS;
         settings.sources[0].last_checked_at = Some(last_checked);
         settings.sources[1].last_checked_at = Some(last_checked);
         lists.save_settings(settings).unwrap();

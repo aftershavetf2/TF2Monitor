@@ -1,8 +1,8 @@
 use crate::{
     ban_data::{self, models::ExportBan, storage},
     models::steamid::SteamID,
+    utils::utc_today,
 };
-use chrono::Utc;
 use diesel::{Connection, SqliteConnection};
 use std::{
     collections::HashSet,
@@ -98,9 +98,9 @@ pub fn start(
         .name("community-reputation".into())
         .spawn(move || {
             let mut sent = HashSet::new();
-            let mut generation = (control.revision(), Utc::now().date_naive());
+            let mut generation = (control.revision(), utc_today());
             loop {
-                let current = (control.revision(), Utc::now().date_naive());
+                let current = (control.revision(), utc_today());
                 if current != generation {
                     sent.clear();
                     generation = current;

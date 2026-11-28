@@ -338,7 +338,7 @@ fn add_player_sourcebans(player: &Player, ui: &mut Ui) {
     if reputation.source_bans.is_empty() {
         ui.label("No bans found in available data");
     }
-    let today = chrono::Utc::now().date_naive();
+    let today = crate::utils::utc_today();
     let details_color = ui.visuals().weak_text_color();
     for ban in &reputation.source_bans {
         super::markings::add_sourceban_row(ui, ban, today, details_color);

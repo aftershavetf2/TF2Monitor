@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -94,20 +94,20 @@ impl ExportBan {
             .into_iter()
             .flatten()
         {
-            NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
+            Date::strptime("%Y-%m-%d", date)?;
         }
         Ok(())
     }
 
-    pub fn active_on(&self, today: NaiveDate) -> bool {
+    pub fn active_on(&self, today: Date) -> bool {
         self.removed_at.is_none()
             && self.remove_type.is_none()
             && self.expires_at.as_ref().is_none_or(|date| {
-                NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|expires| expires > today)
+                Date::strptime("%Y-%m-%d", date).is_ok_and(|expires| expires > today)
             })
     }
 
-    pub fn status_on(&self, today: NaiveDate) -> &'static str {
+    pub fn status_on(&self, today: Date) -> &'static str {
         if self.remove_type.as_deref() == Some("expired") {
             "Expired"
         } else if self.removed_at.is_some() || self.remove_type.is_some() {

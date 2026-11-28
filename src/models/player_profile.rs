@@ -39,8 +39,7 @@ impl PlayerProfile {
                         avatar_full: a.avatar_full_url.clone(),
                         account_age: a
                             .created_date
-                            .and_then(chrono::DateTime::from_timestamp_secs)
-                            .map(|d| d.with_timezone(&chrono::Local)),
+                            .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok()),
                     });
             let friendships = queries::get_friendships(conn, id, false)?;
             let friends = if account

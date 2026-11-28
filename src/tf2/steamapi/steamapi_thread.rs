@@ -20,7 +20,7 @@ use crate::{
         steamapi::SteamApiMsg,
     },
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -249,7 +249,7 @@ impl SteamApiThread {
 
     fn fetch_summaries(&mut self, lobby: &Lobby) {
         let mut summaries_to_fetch = Vec::new();
-        let current_time = Utc::now().timestamp();
+        let current_time = Timestamp::now().as_second();
 
         for player in lobby.players.iter() {
             if player.steam_info.is_none() {
@@ -263,10 +263,8 @@ impl SteamApiThread {
                         current_time - account.last_updated > DB_CACHE_TTL_ACCOUNT_SECONDS;
 
                     // Convert database account to PlayerSteamInfo
-                    let account_age = account.created_date.map(|ts| {
-                        chrono::DateTime::from_timestamp(ts, 0)
-                            .unwrap_or(chrono::DateTime::UNIX_EPOCH)
-                            .with_timezone(&chrono::Local)
+                    let account_age = account.created_date.map(|seconds| {
+                        Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH)
                     });
 
                     let summary = PlayerSteamInfo {
@@ -329,7 +327,7 @@ impl SteamApiThread {
 
                     // Persist to database
                     if let Ok(mut conn) = self.db.get() {
-                        let created_date = account_age.map(|dt| dt.timestamp());
+                        let created_date = account_age.map(|timestamp| timestamp.as_second());
 
                         let new_account = NewAccount {
                             steam_id: steamid.to_u64() as i64,
@@ -338,7 +336,7 @@ impl SteamApiThread {
                             avatar_thumb_url: info.avatar_thumb.clone(),
                             avatar_full_url: info.avatar_full.clone(),
                             public_profile: info.public_profile,
-                            last_updated: Utc::now().timestamp(),
+                            last_updated: Timestamp::now().as_second(),
                             friends_fetched: None,
                             comments_fetched: None,
                             playtimes_fetched: None,
@@ -358,7 +356,7 @@ impl SteamApiThread {
 
     fn fetch_friends(&mut self, lobby: &Lobby) {
         let players = self.get_players_without_friends(lobby);
-        let current_time = Utc::now().timestamp();
+        let current_time = Timestamp::now().as_second();
 
         for player in players {
             let steamid = player.steamid;
@@ -441,7 +439,7 @@ impl SteamApiThread {
 
                     // Persist to database
                     if let Ok(mut conn) = self.db.get() {
-                        let current_time = Utc::now().timestamp();
+                        let current_time = Timestamp::now().as_second();
 
                         // Insert/update each friendship
                         for friend_steamid in &friends {
@@ -498,7 +496,7 @@ impl SteamApiThread {
 
     fn fetch_playtimes(&mut self, lobby: &Lobby) {
         let players = self.get_players_without_playtime(lobby);
-        let current_time = Utc::now().timestamp();
+        let current_time = Timestamp::now().as_second();
 
         for player in players {
             let steamid = player.steamid;
@@ -592,7 +590,7 @@ impl SteamApiThread {
             match &playtime {
                 Tf2PlayMinutes::PlayMinutes(minutes) => {
                     if let Ok(mut conn) = self.db.get() {
-                        let current_time = Utc::now().timestamp();
+                        let current_time = Timestamp::now().as_second();
 
                         let new_playtime = NewPlaytime {
                             steam_id: steamid.to_u64() as i64,
@@ -636,7 +634,7 @@ impl SteamApiThread {
                 Tf2PlayMinutes::Unknown => {
                     // For Unknown playtime, store NULL to avoid re-fetching
                     if let Ok(mut conn) = self.db.get() {
-                        let current_time = Utc::now().timestamp();
+                        let current_time = Timestamp::now().as_second();
 
                         let new_playtime = NewPlaytime {
                             steam_id: steamid.to_u64() as i64,
@@ -698,7 +696,7 @@ impl SteamApiThread {
             return;
         }
         if let Some(bans) = self.steam_api.get_bans(bans_to_fetch) {
-            let current_time = Utc::now().timestamp();
+            let current_time = Timestamp::now().as_second();
 
             for ban in bans {
                 // Send to lobby
@@ -840,7 +838,7 @@ impl SteamApiThread {
 
     fn fetch_comments(&mut self, lobby: &Lobby) {
         let mut comments_to_fetch = Vec::new();
-        let current_time = Utc::now().timestamp();
+        let current_time = Timestamp::now().as_second();
 
         for player in lobby.players.iter() {
             if player.profile_comments.is_none() {
@@ -924,7 +922,7 @@ impl SteamApiThread {
 
                     // Persist to database
                     if let Ok(mut conn) = self.db.get() {
-                        let current_time = Utc::now().timestamp();
+                        let current_time = Timestamp::now().as_second();
 
                         for comment in &comments {
                             let new_comment = NewComment {

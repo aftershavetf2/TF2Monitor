@@ -7,9 +7,11 @@ use crate::{
     tf2::lobby::{Lobby, Player, Team, player_attribute_description},
 };
 use bus::BusReader;
+use jiff::civil::{Date, DateTime, Time};
+use regex::Regex;
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     thread::{self, sleep},
     time::Instant,
 };
@@ -288,21 +290,70 @@ fn party_notification(
 }
 
 fn title_without_date(title: &str) -> &str {
-    if let Some((name, suffix)) = title.rsplit_once(" - ") {
-        let suffix = suffix.trim();
-        if chrono::NaiveDate::parse_from_str(suffix, "%Y-%m-%d").is_ok()
-            || chrono::NaiveDateTime::parse_from_str(suffix, "%Y-%m-%d %H:%M:%S%.f").is_ok()
-            || chrono::DateTime::parse_from_rfc3339(suffix).is_ok()
-        {
-            return name;
-        }
+    match title.rsplit_once(" - ") {
+        Some((name, suffix)) if is_list_date_suffix(suffix.trim()) => name,
+        _ => title,
     }
-    title
+}
+
+fn is_list_date_suffix(suffix: &str) -> bool {
+    static RFC3339: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$",
+        )
+        .unwrap()
+    });
+
+    if Date::strptime("%Y-%m-%d", suffix).is_ok() {
+        return true;
+    }
+
+    // List names can contain more fractional digits than Jiff stores.
+    let local_time = match suffix.split_once('.') {
+        Some((whole, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            whole
+        }
+        _ => suffix,
+    };
+    if DateTime::strptime("%Y-%m-%d %H:%M:%S", local_time).is_ok() {
+        return true;
+    }
+
+    RFC3339.captures(suffix).is_some_and(|parts| {
+        Date::strptime("%Y-%m-%d", &parts[1]).is_ok()
+            && Time::strptime("%H:%M:%S", &parts[2]).is_ok()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_strips_supported_dates_and_preserves_other_suffixes() {
+        for title in [
+            "List A - 2026-11-18",
+            "List A - 2026-11-18 11:28:14",
+            "List A - 2026-11-18 11:28:14.123",
+            "List A - 2026-11-18 11:28:14.123456789012",
+            "List A - 2026-11-18T11:28:14.123+01:00",
+            "List A - 2026-11-18T11:28:14.123456789012+01:00",
+            "List A - 2026-11-18t11:28:14z",
+        ] {
+            assert_eq!(title_without_date(title), "List A", "{title}");
+        }
+        for title in [
+            "List A - EU",
+            "List A - 2026-02-30",
+            "List A - 2026-11-18T11:28:14",
+            "List A - 2026-11-18T11:28:14+01",
+            "List A - 2026-11-18T11:28:14+24:00",
+        ] {
+            assert_eq!(title_without_date(title), title);
+        }
+    }
 
     #[test]
     fn party_notifications_include_matching_attributes_per_list_without_timestamp_suffixes() {

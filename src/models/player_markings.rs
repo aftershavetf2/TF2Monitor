@@ -222,7 +222,7 @@ impl PlayerMarkings {
                 marking.flags.push(flag);
                 marking.last_seen = Some(PlayerLastSeen {
                     player_name: (!name.is_empty()).then(|| name.to_owned()),
-                    time: chrono::Utc::now().timestamp(),
+                    time: jiff::Timestamp::now().as_second(),
                 });
             } else if !enable {
                 marking.flags.retain(|value| *value != flag);

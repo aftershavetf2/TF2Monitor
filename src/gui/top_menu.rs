@@ -12,6 +12,7 @@ use crate::{
     tf2bd::models::PlayerAttribute,
 };
 use eframe::egui::{Ui, ViewportCommand};
+use jiff::{Timestamp, tz::TimeZone};
 
 pub fn add_top_menu(ui: &mut Ui, app_win: &mut AppWin) {
     theme::menu_bar().ui(ui, |ui| {
@@ -305,13 +306,15 @@ fn source_ban_data_menu(ui: &mut Ui, app_win: &AppWin) {
         let time = status
             .state
             .last_attempt
-            .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
-            .map(|value| {
-                let local = value.with_timezone(&chrono::Local);
-                if local.date_naive() == chrono::Local::now().date_naive() {
-                    local.format("Today at %H:%M").to_string()
+            .and_then(|seconds| Timestamp::from_second(seconds).ok())
+            .map(|timestamp| {
+                let zone = TimeZone::system();
+                let today = zone.to_datetime(Timestamp::now()).date();
+                let local = zone.to_datetime(timestamp);
+                if local.date() == today {
+                    local.strftime("Today at %H:%M").to_string()
                 } else {
-                    local.format("%Y-%m-%d %H:%M").to_string()
+                    local.strftime("%Y-%m-%d %H:%M").to_string()
                 }
             })
             .unwrap_or_else(|| "Never".into());

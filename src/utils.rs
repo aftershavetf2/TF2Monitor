@@ -1,58 +1,61 @@
-use chrono::{DateTime, Local};
-use date_component::date_component;
+use jiff::{
+    Timestamp, Unit,
+    civil::Date,
+    tz::{Offset, TimeZone},
+};
 use std::error::Error;
 
 // From https://stevedonovan.github.io/rust-gentle-intro/6-error-handling.html
 // Thanks Steve.
 pub type BoxResult<T> = Result<T, Box<dyn Error>>;
 
-pub fn duration_as_string(when: DateTime<Local>) -> String {
-    let now = Local::now();
-    let days = (now - when).num_days();
+pub fn utc_today() -> Date {
+    Offset::UTC.to_datetime(Timestamp::now()).date()
+}
 
-    // Special case for today
-    if days == 0 {
+pub fn duration_as_string(when: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
+    let elapsed = now.duration_since(when).abs();
+    if elapsed.as_hours() < 24 {
         return "Today".to_string();
     }
 
-    let date_interval = date_component::calculate(&when, &now);
-    let years = if date_interval.year > 0 {
-        format!("{}y ", date_interval.year)
-    } else {
-        "".to_string()
-    };
+    let date = zone.to_datetime(when).date();
+    let today = zone.to_datetime(now).date();
+    if let Ok(span) = date.min(today).until((Unit::Year, date.max(today))) {
+        if span.get_years() != 0 {
+            return format!("{}y ", span.get_years());
+        }
+        if span.get_months() != 0 {
+            return format!("{}mo ", span.get_months());
+        }
+        if span.get_days() != 0 {
+            return format!("{}days ", span.get_days());
+        }
+    }
 
-    let months = if date_interval.year == 0 && date_interval.month > 0 {
-        format!("{}mo ", date_interval.month)
-    } else {
-        "".to_string()
-    };
+    format!("{}h ", elapsed.as_hours())
+}
 
-    let days = if date_interval.year == 0 && date_interval.month == 0 && date_interval.day > 0 {
-        format!("{}days ", date_interval.day)
-    } else {
-        "".to_string()
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::SignedDuration;
 
-    let hours = if date_interval.year == 0
-        && date_interval.month == 0
-        && date_interval.day == 0
-        && date_interval.hour > 0
-    {
-        format!("{}h ", date_interval.hour)
-    } else {
-        "".to_string()
-    };
+    #[test]
+    fn account_age_uses_elapsed_hours_for_today_and_local_dates_for_months() {
+        let zone = TimeZone::fixed(Offset::from_hours(2).unwrap());
+        let now = "2026-05-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
-    let minutes = if date_interval.year == 0
-        && date_interval.month == 0
-        && date_interval.day == 0
-        && date_interval.minute > 0
-    {
-        format!("{}m ", date_interval.hour)
-    } else {
-        "".to_string()
-    };
+        assert_eq!(
+            duration_as_string(now - SignedDuration::from_hours(23), now, &zone),
+            "Today"
+        );
+        assert_eq!(
+            duration_as_string(now - SignedDuration::from_hours(24), now, &zone),
+            "1days "
+        );
 
-    format!("{}{}{}{}{}", years, months, days, hours, minutes)
+        let created = "2026-03-31T23:00:00Z".parse::<Timestamp>().unwrap();
+        assert_eq!(duration_as_string(created, now, &zone), "1mo ");
+    }
 }

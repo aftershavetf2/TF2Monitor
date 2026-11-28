@@ -22,7 +22,7 @@ use crate::{
     models::{app_settings::AppSettings, steamid::SteamID},
     reputation::Reputation,
 };
-use chrono::{DateTime, Local, TimeZone};
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::{collections::HashSet, error::Error};
 
@@ -108,13 +108,8 @@ impl SteamApi {
 }
 
 impl SteamApiPlayer {
-    pub fn get_account_age(&self) -> Option<DateTime<Local>> {
-        self.timecreated?;
-
-        let timecreated = self.timecreated.unwrap() as i64;
-        match Local.timestamp_opt(timecreated, 0) {
-            chrono::offset::LocalResult::Single(x) => Some(x),
-            _ => None,
-        }
+    pub fn get_account_age(&self) -> Option<Timestamp> {
+        let seconds = i64::try_from(self.timecreated?).ok()?;
+        Timestamp::from_second(seconds).ok()
     }
 }

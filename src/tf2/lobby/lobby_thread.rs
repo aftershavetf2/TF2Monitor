@@ -18,8 +18,8 @@ use crate::{
     tf2::logfile::LogLine,
 };
 use bus::BusReader;
-use chrono::prelude::*;
 use diesel::Connection;
+use jiff::{Timestamp, tz::TimeZone};
 use std::collections::{HashMap, HashSet};
 use std::{
     sync::{Arc, Mutex},
@@ -127,7 +127,7 @@ impl LobbyThread {
     }
 
     fn process_g15_dump(&mut self, g15_dump: G15DumpPlayerOutput) {
-        let now = Local::now();
+        let now = Timestamp::now();
         let mut lobby = self.shared_lobby.get();
         if g15_dump.generation != lobby.g15_generation {
             return;
@@ -349,7 +349,7 @@ impl LobbyThread {
         log::info!("*** Creating new lobby ***");
 
         let mut lobby = self.shared_lobby.get();
-        let now = Local::now();
+        let now = Timestamp::now();
 
         lobby.creation_date = now;
 
@@ -377,7 +377,12 @@ impl LobbyThread {
 
         lobby.session_id += 1;
         lobby.g15_generation += 1;
-        lobby.lobby_id = format!("{}:{}", now.to_rfc3339(), lobby.session_id);
+        let local_offset = TimeZone::system().to_offset(now);
+        lobby.lobby_id = format!(
+            "{}:{}",
+            now.display_with_offset(local_offset),
+            lobby.session_id
+        );
 
         lobby.players.clear();
         lobby.chat.clear();
@@ -480,7 +485,7 @@ impl LobbyThread {
     // and remove those who are still active
     // and remove those who are older than a certain seconds
     fn purge_old_players(&mut self) {
-        let when = Local::now();
+        let when = Timestamp::now();
         let mut lobby = self.shared_lobby.get();
 
         let lobby_steamids: HashSet<SteamID> = lobby.players.iter().map(|p| p.steamid).collect();
@@ -496,8 +501,8 @@ impl LobbyThread {
                 continue;
             }
 
-            let age = when - player.last_seen;
-            if age.num_seconds() < RECENTLY_LEFT_TIMEOUT_REMOVAL_SECONDS {
+            let age = when.duration_since(player.last_seen);
+            if age.as_secs() < RECENTLY_LEFT_TIMEOUT_REMOVAL_SECONDS {
                 // Keep the player in the recently list for a bit longer
                 recently_left_to_keep.push(player.clone());
             } else {
