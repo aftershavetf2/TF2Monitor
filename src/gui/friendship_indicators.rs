@@ -1,7 +1,9 @@
 use crate::models::AppWin;
 use eframe::egui::{Color32, Pos2, Stroke, Ui};
 
-pub(super) const FRIENDSHIP_ENDPOINT_RADIUS: f32 = 3.0;
+const FRIENDSHIP_ENDPOINT_RADIUS: f32 = 3.0;
+const FRIENDSHIP_CURVE_WIDTH: f32 = 6.0;
+pub(super) const FRIENDSHIP_ANCHOR_OFFSET: f32 = FRIENDSHIP_CURVE_WIDTH + 2.0;
 
 pub fn add_friendship_indicators(app_win: &mut AppWin, ui: &mut Ui) {
     let indicator_color = Color32::WHITE;
@@ -37,18 +39,16 @@ pub fn add_friendship_indicators(app_win: &mut AppWin, ui: &mut Ui) {
                 }
 
                 if let Some(end_pos) = app_win.friendship_positions.get(steamid) {
-                    // Draw a line between the two players
-                    // The left/right direction of the line
-                    // depends on the two steamids
-                    let dir = 1 == (player.steamid.to_u64() ^ steamid.to_u64()) & 1;
-                    draw_curve(ui, *start_pos, *end_pos, &stroke, dir);
+                    // Different low bits mean the sum of the SteamID64 values is odd.
+                    let bend_right = (player.steamid.to_u64() ^ steamid.to_u64()) & 1 != 0;
+                    draw_curve(ui, *start_pos, *end_pos, &stroke, bend_right);
                 }
             }
         }
     }
 }
 
-fn draw_curve(ui: &mut Ui, start_pos: Pos2, end_pos: Pos2, stroke: &Stroke, dir: bool) {
+fn draw_curve(ui: &mut Ui, start_pos: Pos2, end_pos: Pos2, stroke: &Stroke, bend_right: bool) {
     for position in [start_pos, end_pos] {
         ui.painter()
             .circle_filled(position, FRIENDSHIP_ENDPOINT_RADIUS, stroke.color);
@@ -62,8 +62,7 @@ fn draw_curve(ui: &mut Ui, start_pos: Pos2, end_pos: Pos2, stroke: &Stroke, dir:
 
     // These are lines between players in the same team
     const NSEGS: usize = 6;
-    const PEAK_X: f32 = 9.5;
-    const XES: [f32; NSEGS] = [0.0, 6.0, 9.0, PEAK_X, 9.0, 6.0];
+    const XES: [f32; NSEGS] = [0.0, 0.65, 0.95, 1.0, 0.95, 0.65];
 
     let y_delta = end_pos.y - start_pos.y;
     let y_delta_inc = y_delta / NSEGS as f32;
@@ -71,12 +70,12 @@ fn draw_curve(ui: &mut Ui, start_pos: Pos2, end_pos: Pos2, stroke: &Stroke, dir:
     let clip = ui
         .clip_rect()
         .shrink(stroke.width * 0.5 + 1.0 / ui.ctx().pixels_per_point());
-    let (room, sign) = if dir {
-        (clip.right() - start_pos.x, -1.0)
+    let (room, sign) = if bend_right {
+        (clip.right() - start_pos.x, 1.0)
     } else {
-        (start_pos.x - clip.left(), 1.0)
+        (start_pos.x - clip.left(), -1.0)
     };
-    let x_scale = sign * (1.0 + y_delta.abs() / 150.0).min(room.max(0.0) / PEAK_X);
+    let x_scale = sign * room.clamp(0.0, FRIENDSHIP_CURVE_WIDTH);
 
     let mut a = Pos2::new(0f32, 0f32);
     let mut b = Pos2::new(0f32, 0f32);
@@ -84,8 +83,8 @@ fn draw_curve(ui: &mut Ui, start_pos: Pos2, end_pos: Pos2, stroke: &Stroke, dir:
         a.y = start_pos.y + i as f32 * y_delta_inc;
         b.y = start_pos.y + (i + 1) as f32 * y_delta_inc;
 
-        a.x = start_pos.x - x_scale * XES[i];
-        b.x = start_pos.x - x_scale * XES[(i + 1) % NSEGS];
+        a.x = start_pos.x + x_scale * XES[i];
+        b.x = start_pos.x + x_scale * XES[(i + 1) % NSEGS];
 
         ui.painter().line_segment([a, b], *stroke);
     }
@@ -94,7 +93,75 @@ fn draw_curve(ui: &mut Ui, start_pos: Pos2, end_pos: Pos2, stroke: &Stroke, dir:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        gui::{scoreboard::add_scoreboard, theme},
+        models::{
+            player_profile::test_app,
+            steamid::{MIN_STEAMID64, SteamID},
+        },
+        tf2::lobby::{Player, Team, friendships::Friendships},
+    };
     use eframe::egui::{self, Rect, pos2};
+
+    #[test]
+    fn scoreboard_friendships_bend_right_for_odd_sums_and_left_for_even_sums() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = test_app();
+        let id = |offset| SteamID::from_u64(MIN_STEAMID64 + offset);
+        app.self_steamid = id(8);
+        app.lobby.players = [
+            (0, Team::Blue),
+            (1, Team::Blue),
+            (2, Team::Blue),
+            (4, Team::Blue),
+            (8, Team::Red),
+        ]
+        .into_iter()
+        .map(|(offset, team)| Player {
+            steamid: id(offset),
+            name: format!("Player {offset}"),
+            team,
+            friends: match offset {
+                0 => Some([id(1), app.self_steamid].into_iter().collect()),
+                2 => Some([id(4)].into_iter().collect()),
+                _ => None,
+            },
+            ..Default::default()
+        })
+        .collect();
+        app.lobby.friendships = Friendships::from_lobby(&app.lobby);
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_max(Pos2::ZERO, pos2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let output = super::super::tests::run_ui(&ctx, input, |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                add_scoreboard(&mut app, ui);
+                add_friendship_indicators(&mut app, ui);
+            });
+        });
+
+        for (first, second, direction) in [(0, 1, 1.0), (2, 4, -1.0)] {
+            let start = app.friendship_positions[&id(first)];
+            let end = app.friendship_positions[&id(second)];
+            assert_eq!(start.x, end.x);
+            let mut greatest_bend: f32 = 0.0;
+            for shape in &output.shapes {
+                if let egui::Shape::LineSegment { points, .. } = &shape.shape
+                    && points.iter().all(|p| p.y >= start.y && p.y <= end.y)
+                {
+                    for point in points {
+                        let offset = (point.x - start.x) * direction;
+                        assert!(offset >= 0.0);
+                        greatest_bend = greatest_bend.max(offset);
+                    }
+                }
+            }
+            assert!(greatest_bend > FRIENDSHIP_ENDPOINT_RADIUS);
+        }
+    }
 
     #[test]
     fn friendship_curves_stay_inside_both_horizontal_edges() {
