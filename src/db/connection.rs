@@ -192,6 +192,13 @@ fn remove_legacy_sourcebans(conn: &mut SqliteConnection) -> QueryResult<()> {
 /// It creates tables if they don't exist, ensuring the database schema matches
 /// the current entity definitions.
 pub(crate) fn setup_schema(conn: &mut SqliteConnection) -> Result<(), Box<dyn std::error::Error>> {
+    diesel::sql_query(
+        "CREATE TABLE IF NOT EXISTS manually_added_players (
+            steam_id INTEGER PRIMARY KEY NOT NULL
+        )",
+    )
+    .execute(conn)?;
+
     // Create account table
     diesel::sql_query(
         "CREATE TABLE IF NOT EXISTS account (

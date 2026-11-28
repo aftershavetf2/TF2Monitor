@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, ErrorKind, prelude::*};
 
-const SETTINGS_FILENAME: &str = "settings.json";
+pub(super) const SETTINGS_FILENAME: &str = "settings.json";
 
 fn get_true() -> bool {
     true

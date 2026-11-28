@@ -41,6 +41,12 @@ diesel::table! {
 }
 
 diesel::table! {
+    manually_added_players (steam_id) {
+        steam_id -> BigInt,
+    }
+}
+
+diesel::table! {
     player_notes (steam_id) {
         steam_id -> BigInt,
         note -> Text,

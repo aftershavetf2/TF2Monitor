@@ -1,6 +1,10 @@
-use super::theme;
+use super::{add_player_dialog, theme};
 use crate::{
-    db::{connection::DbPool, entities::Account, queries::get_all_accounts},
+    db::{
+        connection::DbPool,
+        entities::Account,
+        queries::{get_all_accounts, get_manually_added_player_ids},
+    },
     models::{AppWin, player_markings::MarkingsSnapshot, steamid::SteamID},
     tf2bd::models::PlayerAttribute,
 };
@@ -39,11 +43,13 @@ pub fn show_player_database_window(app_win: &mut AppWin, ctx: &egui::Context) {
     if !window_open {
         app_win.player_database_window_open = false;
     }
+    add_player_dialog::show(app_win, ctx);
 }
 
 fn show_player_database_content(ui: &mut Ui, app_win: &mut AppWin) {
-    let accounts = match load_cached_accounts(&app_win.db) {
-        Ok(accounts) => accounts,
+    show_player_database_filters(ui, app_win);
+    let (accounts, added_ids) = match load_database_players(&app_win.db) {
+        Ok(players) => players,
         Err(error) => {
             ui.colored_label(ui.visuals().error_fg_color, error);
             return;
@@ -51,16 +57,19 @@ fn show_player_database_content(ui: &mut Ui, app_win: &mut AppWin) {
     };
 
     let markings = app_win.markings.snapshot();
-    let players = merge_marked_players(accounts, &markings);
-    show_player_database_filters(ui, app_win);
+    let players = merge_database_players(accounts, &markings, added_ids);
     show_player_database_results(ui, app_win, &players);
 }
 
-fn load_cached_accounts(db: &DbPool) -> Result<Vec<Account>, String> {
+fn load_database_players(db: &DbPool) -> Result<(Vec<Account>, Vec<u64>), String> {
     let mut conn = db
         .get()
         .map_err(|error| format!("Database error: {error}"))?;
-    get_all_accounts(&mut conn).map_err(|error| format!("Failed to load accounts: {error}"))
+    let accounts =
+        get_all_accounts(&mut conn).map_err(|error| format!("Failed to load accounts: {error}"))?;
+    let added_ids = get_manually_added_player_ids(&mut conn)
+        .map_err(|error| format!("Failed to load manually added players: {error}"))?;
+    Ok((accounts, added_ids))
 }
 
 struct DatabasePlayer<'a> {
@@ -69,11 +78,12 @@ struct DatabasePlayer<'a> {
     flags: &'a [PlayerAttribute],
 }
 
-fn merge_marked_players(
+fn merge_database_players(
     accounts: Vec<Account>,
     markings: &MarkingsSnapshot,
+    added_ids: Vec<u64>,
 ) -> Vec<DatabasePlayer<'_>> {
-    let cached_ids: HashSet<_> = accounts
+    let mut included_ids: HashSet<_> = accounts
         .iter()
         .map(|account| account.steam_id as u64)
         .collect();
@@ -91,24 +101,25 @@ fn merge_marked_players(
         })
         .collect();
 
-    for (&id, marking) in markings {
-        if cached_ids.contains(&id) {
+    let cached_count = players.len();
+    for id in markings.keys().copied().chain(added_ids) {
+        if !included_ids.insert(id) {
             continue;
         }
+        let marking = markings.get(&id);
         let name = marking
-            .last_seen
-            .as_ref()
+            .and_then(|marking| marking.last_seen.as_ref())
             .and_then(|seen| seen.player_name.clone())
             .unwrap_or_else(|| id.to_string());
         players.push(DatabasePlayer {
             steamid: SteamID::from_u64(id),
             name,
-            flags: &marking.flags,
+            flags: marking.map_or(&[][..], |marking| marking.flags.as_slice()),
         });
     }
 
     // Cached accounts already arrive in display order.
-    if players.len() > cached_ids.len() {
+    if players.len() > cached_count {
         players.sort_unstable_by(|a, b| {
             a.name
                 .cmp(&b.name)
@@ -119,7 +130,15 @@ fn merge_marked_players(
 }
 
 fn show_player_database_filters(ui: &mut Ui, app_win: &mut AppWin) {
-    theme::section_heading(ui, "Filters");
+    egui::containers::Sides::new().shrink_left().wrap().show(
+        ui,
+        |ui| theme::section_heading(ui, "Filters"),
+        |ui| {
+            if ui.button("Add Player").clicked() {
+                app_win.add_player_dialog = Some(add_player_dialog::AddPlayerDialog::default());
+            }
+        },
+    );
 
     if ui
         .add(
@@ -292,6 +311,55 @@ fn player_matches_filters(player: &DatabasePlayer<'_>, app_win: &AppWin) -> bool
 mod tests {
     use super::*;
     use crate::models::player_profile::{seed_account, test_app};
+
+    #[test]
+    fn manually_added_ids_survive_reopening_and_merge_with_profiles_and_markings() {
+        use crate::{db::connection::setup_schema, db::queries::add_player_manually};
+        use diesel::{Connection, SqliteConnection};
+
+        let path = std::env::temp_dir().join(format!(
+            "tf2monitor-manually-added-{}.sqlite",
+            std::process::id()
+        ));
+        let database_url = path.to_str().unwrap();
+        let id = SteamID::parse_steamid3("[U:1:12345]").unwrap();
+        {
+            let mut conn = SqliteConnection::establish(database_url).unwrap();
+            setup_schema(&mut conn).unwrap();
+            add_player_manually(&mut conn, id).unwrap();
+            let duplicate = SteamID::parse_steamid2("STEAM_0:1:6172").unwrap();
+            add_player_manually(&mut conn, duplicate).unwrap();
+        }
+
+        let mut conn = SqliteConnection::establish(database_url).unwrap();
+        setup_schema(&mut conn).unwrap();
+        let ids = get_manually_added_player_ids(&mut conn).unwrap();
+        assert_eq!(ids, [id.to_u64()]);
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
+
+        let app = test_app();
+        let markings = app.markings.snapshot();
+        let players = merge_database_players(vec![], &markings, ids.clone());
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, id.to_u64().to_string());
+
+        app.markings
+            .set_flag(id, "Offline Name", PlayerAttribute::Cool, true)
+            .unwrap();
+        let markings = app.markings.snapshot();
+        let players = merge_database_players(vec![], &markings, ids.clone());
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, "Offline Name");
+        assert_eq!(players[0].flags, [PlayerAttribute::Cool]);
+
+        seed_account(&app, id, "Steam Name");
+        let accounts = get_all_accounts(&mut app.db.get().unwrap()).unwrap();
+        let players = merge_database_players(accounts, &markings, ids);
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, "Steam Name");
+        assert_eq!(players[0].flags, [PlayerAttribute::Cool]);
+    }
 
     #[test]
     fn database_window_keeps_the_height_set_by_the_user() {

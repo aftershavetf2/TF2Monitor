@@ -13,6 +13,7 @@ mod get_friendlist;
 mod get_player_summaries;
 mod get_steam_comments;
 mod get_tf2_play_minutes;
+pub(crate) mod resolve_vanity_url;
 pub mod steamapi_thread;
 
 use self::get_player_summaries::get_player_summaries;

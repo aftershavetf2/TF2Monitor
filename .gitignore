@@ -11,5 +11,6 @@ playerlist - Copy.json
 /data/tf2bd/
 
 /player-markings.json
+/playerlist.tf2bd.json
 /player-markings.lock
 /.tf2monitor-markings-*.tmp

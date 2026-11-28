@@ -1,4 +1,5 @@
 pub mod account_age;
+pub(crate) mod add_player_dialog;
 pub mod background_image;
 pub mod chat;
 pub mod colors;

@@ -56,6 +56,7 @@ pub struct AppWin {
     pub player_database_filters: HashSet<PlayerAttribute>,
     pub player_database_search: String,
     pub player_database_page: usize,
+    pub(crate) add_player_dialog: Option<crate::gui::add_player_dialog::AddPlayerDialog>,
 
     pub tf2bd_lists: crate::tf2bd::player_lists::PlayerLists,
     pub tf2bd_lists_window: crate::gui::tf2bd_lists_window::ListsWindow,
@@ -116,6 +117,7 @@ impl AppWin {
             player_database_filters: HashSet::new(),
             player_database_search: String::new(),
             player_database_page: 0,
+            add_player_dialog: None,
             tf2bd_lists: Default::default(),
             tf2bd_lists_window: Default::default(),
             db,

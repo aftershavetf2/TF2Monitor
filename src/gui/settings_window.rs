@@ -2,7 +2,7 @@ use super::theme;
 use crate::models::{
     AppWin, TempSettings,
     app_settings::{DEFAULT_LAUNCH_OPTIONS, DEFAULT_LOG_FILENAME},
-    steamid::{MIN_STEAMID64, SteamID},
+    steamid::SteamID,
 };
 use eframe::egui::{self, TextEdit, Ui};
 
@@ -138,17 +138,7 @@ fn field_label_with_default(ui: &mut Ui, label: &str, value: &mut String, defaul
 
 fn parse_steam_id(input: &str) -> Option<SteamID> {
     let input = input.trim();
-    if let Some(account) = input
-        .strip_prefix("[U:1:")
-        .and_then(|id| id.strip_suffix(']'))
-    {
-        let account = account.parse::<u32>().ok()?;
-        return Some(SteamID::from_u64(MIN_STEAMID64 + u64::from(account)));
-    }
-
-    let id = input.parse::<u64>().ok()?;
-    let range = MIN_STEAMID64..=MIN_STEAMID64 + u64::from(u32::MAX);
-    range.contains(&id).then(|| SteamID::from_u64(id))
+    SteamID::parse_steamid64(input).or_else(|| SteamID::parse_steamid3(input))
 }
 
 fn save_settings(app_win: &mut AppWin, temp: TempSettings, steamid: SteamID) {
@@ -163,6 +153,7 @@ fn save_settings(app_win: &mut AppWin, temp: TempSettings, steamid: SteamID) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::steamid::MIN_STEAMID64;
 
     #[test]
     fn steam_id_field_accepts_both_formats_and_rejects_incomplete_input() {

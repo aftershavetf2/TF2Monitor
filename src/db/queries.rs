@@ -4,7 +4,8 @@ use super::entities::{
     Account, Comment, Friendship, Game, NewAccount, NewComment, NewFriendship, NewPlaytime,
     NewSteamBan,
 };
-use super::schema::{account, comments, friendship, playtime, steam_bans};
+use super::schema::{account, comments, friendship, manually_added_players, playtime, steam_bans};
+use crate::models::steamid::SteamID;
 
 /// Get all friendships for a given steam_id.
 ///
@@ -86,6 +87,22 @@ pub fn get_all_accounts(
     account::table
         .order((dsl::name.asc(), dsl::steam_id.asc()))
         .load::<Account>(conn)
+}
+
+pub fn get_manually_added_player_ids(conn: &mut SqliteConnection) -> QueryResult<Vec<u64>> {
+    let ids = manually_added_players::table
+        .select(manually_added_players::steam_id)
+        .load::<i64>(conn)?;
+    Ok(ids.into_iter().map(|id| id as u64).collect())
+}
+
+pub fn add_player_manually(conn: &mut SqliteConnection, steamid: SteamID) -> QueryResult<()> {
+    diesel::insert_into(manually_added_players::table)
+        .values(manually_added_players::steam_id.eq(steamid.to_u64() as i64))
+        .on_conflict(manually_added_players::steam_id)
+        .do_nothing()
+        .execute(conn)?;
+    Ok(())
 }
 
 /// Insert or update an account record.

@@ -16,7 +16,10 @@ use diesel::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::steamid::{MIN_STEAMID64, SteamID};
+use super::{
+    app_settings::SETTINGS_FILENAME,
+    steamid::{MIN_STEAMID64, SteamID},
+};
 use crate::{
     db::{
         connection::DbPool,
@@ -27,6 +30,8 @@ use crate::{
 
 pub const FILENAME: &str = "player-markings.json";
 const LEGACY_FILENAME: &str = "playerlist.json";
+const TF2BD_FILENAME: &str = "playerlist.tf2bd.json";
+const TF2BD_SCHEMA: &str = "https://raw.githubusercontent.com/PazerOP/tf2_bot_detector/master/schemas/v3/playerlist.schema.json";
 const VERSION: u32 = 1;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -74,6 +79,74 @@ struct Document<Players> {
     players: Players,
 }
 
+#[derive(Serialize)]
+struct Tf2bdExport<'a> {
+    #[serde(rename = "$schema")]
+    schema: &'static str,
+    players: Vec<Tf2bdExportPlayer<'a>>,
+}
+
+#[derive(Serialize)]
+struct Tf2bdExportPlayer<'a> {
+    steamid: String,
+    attributes: Vec<PlayerAttribute>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    proof: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen: Option<Tf2bdExportLastSeen<'a>>,
+}
+
+#[derive(Serialize)]
+struct Tf2bdExportLastSeen<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    player_name: Option<&'a str>,
+    time: i64,
+}
+
+impl<'a> Tf2bdExportPlayer<'a> {
+    fn from_marking(id: u64, marking: &'a PlayerMarking) -> Option<Self> {
+        let account_id = u32::try_from(id.checked_sub(MIN_STEAMID64)?).ok()?;
+        let mut attributes = Vec::new();
+        for flag in &marking.flags {
+            let attribute = match flag {
+                PlayerAttribute::Cool => continue,
+                PlayerAttribute::Bot => PlayerAttribute::Cheater,
+                PlayerAttribute::Cheater
+                | PlayerAttribute::Suspicious
+                | PlayerAttribute::Exploiter
+                | PlayerAttribute::Toxic => *flag,
+            };
+            if !attributes.contains(&attribute) {
+                attributes.push(attribute);
+            }
+        }
+        if attributes.is_empty() {
+            return None;
+        }
+
+        let mut proof = Vec::new();
+        if marking.flags.contains(&PlayerAttribute::Bot) {
+            proof.push("Bot Player");
+        }
+        if !marking.note.is_empty() {
+            proof.push(&marking.note);
+        }
+
+        Some(Self {
+            steamid: format!("[U:1:{account_id}]"),
+            attributes,
+            proof,
+            last_seen: marking
+                .last_seen
+                .as_ref()
+                .map(|last_seen| Tf2bdExportLastSeen {
+                    player_name: last_seen.player_name.as_deref(),
+                    time: last_seen.time,
+                }),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct PlayerMarkings {
     path: Option<PathBuf>,
@@ -105,7 +178,7 @@ impl PlayerMarkings {
                 let legacy = path.with_file_name(LEGACY_FILENAME);
                 let mut conn = db.get()?;
                 let players = migrate(&mut conn, &legacy)?;
-                write_json(path, &players, true)?;
+                write_markings(path, &players, true)?;
                 players
             }
             Err(error) => return Err(error.into()),
@@ -183,16 +256,26 @@ impl PlayerMarkings {
         let current = self.snapshot();
         let mut players = (*current).clone();
         edit(&mut players);
-        if players == *current {
-            return Ok(());
-        }
+        let players = if players == *current {
+            current
+        } else {
+            if let Some(path) = &self.path {
+                write_markings(path, &players, true)?;
+            }
+            let players = Arc::new(players);
+            *self
+                .players
+                .write()
+                .expect("Marking snapshot lock poisoned") = Arc::clone(&players);
+            players
+        };
         if let Some(path) = &self.path {
-            write_json(path, &players, true)?;
+            // Retry the derived export even when the saved markings did not change.
+            let export_path = path.with_file_name(TF2BD_FILENAME);
+            if let Err(error) = write_tf2bd_export(&export_path, &players) {
+                log::error!("Could not update {}: {error}", export_path.display());
+            }
         }
-        *self
-            .players
-            .write()
-            .expect("Marking snapshot lock poisoned") = Arc::new(players);
         Ok(())
     }
 
@@ -210,7 +293,7 @@ impl PlayerMarkings {
     }
 
     pub fn export(&self, path: &Path) -> Result<()> {
-        write_json(path, &self.snapshot(), false)
+        write_markings(path, &self.snapshot(), false)
     }
 }
 
@@ -334,7 +417,33 @@ fn merge_legacy_list(players: &mut MarkingsSnapshot, bytes: &[u8]) -> Result<()>
     Ok(())
 }
 
-fn write_json(path: &Path, players: &MarkingsSnapshot, replace: bool) -> Result<()> {
+fn write_markings(path: &Path, players: &MarkingsSnapshot, replace: bool) -> Result<()> {
+    write_json(
+        path,
+        &Document {
+            version: VERSION,
+            players,
+        },
+        replace,
+    )
+}
+
+fn write_tf2bd_export(path: &Path, players: &MarkingsSnapshot) -> Result<()> {
+    let players = players
+        .iter()
+        .filter_map(|(&id, marking)| Tf2bdExportPlayer::from_marking(id, marking))
+        .collect();
+    write_json(
+        path,
+        &Tf2bdExport {
+            schema: TF2BD_SCHEMA,
+            players,
+        },
+        true,
+    )
+}
+
+fn write_json(path: &Path, document: &impl Serialize, replace: bool) -> Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let directory = path
         .parent()
@@ -361,13 +470,7 @@ fn write_json(path: &Path, players: &MarkingsSnapshot, replace: bool) -> Result<
         }
     };
     let result = (|| -> Result<()> {
-        serde_json::to_writer_pretty(
-            &mut file,
-            &Document {
-                version: VERSION,
-                players,
-            },
-        )?;
+        serde_json::to_writer_pretty(&mut file, document)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         drop(file);
@@ -428,7 +531,8 @@ pub fn start(
     std::sync::mpsc::Sender<MarkingCommand>,
     std::thread::JoinHandle<()>,
 )> {
-    let markings = Arc::new(PlayerMarkings::open(Path::new(FILENAME), db)?);
+    let path = Path::new(SETTINGS_FILENAME).with_file_name(FILENAME);
+    let markings = Arc::new(PlayerMarkings::open(&path, db)?);
     let (sender, receiver) = std::sync::mpsc::channel();
     {
         let mut events = bus.lock().expect("App bus lock poisoned");
@@ -571,6 +675,128 @@ mod tests {
     }
 
     #[test]
+    fn tf2bd_export_syncs_user_flags_and_notes() {
+        let fixture = Fixture::new();
+        let mut players = MarkingsSnapshot::new();
+        players.insert(
+            id(1).to_u64(),
+            PlayerMarking {
+                flags: vec![
+                    PlayerAttribute::Bot,
+                    PlayerAttribute::Cheater,
+                    PlayerAttribute::Cool,
+                    PlayerAttribute::Toxic,
+                    PlayerAttribute::Suspicious,
+                    PlayerAttribute::Exploiter,
+                ],
+                note: "Line one\n🎮 Line two".into(),
+                last_seen: Some(PlayerLastSeen {
+                    player_name: None,
+                    time: 20,
+                }),
+            },
+        );
+        players.insert(
+            id(2).to_u64(),
+            PlayerMarking {
+                flags: vec![PlayerAttribute::Cool],
+                note: "Cool player".into(),
+                ..PlayerMarking::default()
+            },
+        );
+        players.insert(
+            id(3).to_u64(),
+            PlayerMarking {
+                note: "Note only".into(),
+                ..PlayerMarking::default()
+            },
+        );
+        players.insert(
+            MIN_STEAMID64 + u64::from(u32::MAX) + 1,
+            PlayerMarking {
+                flags: vec![PlayerAttribute::Cheater],
+                ..PlayerMarking::default()
+            },
+        );
+        write_markings(&fixture.path(), &players, true).unwrap();
+        let store = fixture.open();
+        let export_path = fixture.directory.join(TF2BD_FILENAME);
+        assert!(!export_path.exists());
+
+        store
+            .set_flag(id(4), "New player", PlayerAttribute::Bot, true)
+            .unwrap();
+        let snapshot = store.snapshot();
+        let last_seen = snapshot[&id(4).to_u64()].last_seen.as_ref().unwrap();
+        let bytes = fs::read(&export_path).unwrap();
+        let export: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            export,
+            serde_json::json!({
+                "$schema": TF2BD_SCHEMA,
+                "players": [
+                    {
+                        "steamid": "[U:1:1]",
+                        "attributes": ["cheater", "racist", "suspicious", "exploiter"],
+                        "proof": ["Bot Player", "Line one\n🎮 Line two"],
+                        "last_seen": {"time": 20},
+                    },
+                    {
+                        "steamid": "[U:1:4]",
+                        "attributes": ["cheater"],
+                        "proof": ["Bot Player"],
+                        "last_seen": {
+                            "player_name": "New player",
+                            "time": last_seen.time,
+                        },
+                    },
+                ],
+            })
+        );
+        let parsed: TF2BDPlayerList = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.players.len(), 2);
+        assert!(snapshot[&id(1).to_u64()] == players[&id(1).to_u64()]);
+
+        store.save_note(id(4), "Edited".into()).unwrap();
+        let export: serde_json::Value =
+            serde_json::from_slice(&fs::read(&export_path).unwrap()).unwrap();
+        assert_eq!(
+            export["players"][1]["proof"],
+            serde_json::json!(["Bot Player", "Edited"])
+        );
+
+        store
+            .set_flag(id(4), "", PlayerAttribute::Bot, false)
+            .unwrap();
+        let parsed: TF2BDPlayerList =
+            serde_json::from_slice(&fs::read(&export_path).unwrap()).unwrap();
+        assert_eq!(parsed.players.len(), 1);
+        assert_eq!(store.snapshot()[&id(4).to_u64()].note, "Edited");
+    }
+
+    #[test]
+    fn failed_tf2bd_export_preserves_saved_marking_and_retries() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let export_path = fixture.directory.join(TF2BD_FILENAME);
+        fs::create_dir(&export_path).unwrap();
+
+        store
+            .set_flag(id(1), "", PlayerAttribute::Cheater, true)
+            .unwrap();
+        let saved = parse(&fs::read(fixture.path()).unwrap()).unwrap();
+        assert_eq!(saved[&id(1).to_u64()].flags, [PlayerAttribute::Cheater]);
+
+        fs::remove_dir(&export_path).unwrap();
+        store
+            .set_flag(id(1), "", PlayerAttribute::Cheater, true)
+            .unwrap();
+        let export: TF2BDPlayerList =
+            serde_json::from_slice(&fs::read(export_path).unwrap()).unwrap();
+        assert_eq!(export.players[0].attributes, [PlayerAttribute::Cheater]);
+    }
+
+    #[test]
     fn migrates_sqlite_notes_and_flags_without_reviving_stale_json() {
         let fixture = Fixture::new();
         fixture.old_database(true);
@@ -678,6 +904,13 @@ mod tests {
         assert!(store.import(&invalid, true).is_err());
 
         store.import(&path, false).unwrap();
+        let export_path = fixture.directory.join(TF2BD_FILENAME);
+        let export: serde_json::Value =
+            serde_json::from_slice(&fs::read(&export_path).unwrap()).unwrap();
+        assert_eq!(
+            export["players"][0]["proof"],
+            serde_json::json!(["Bot Player", "Existing note"])
+        );
         let merged = store.snapshot();
         assert_eq!(
             merged[&id(1).to_u64()].flags,
@@ -688,6 +921,12 @@ mod tests {
         assert_eq!(merged[&id(3).to_u64()].note, "New note");
 
         store.import(&path, true).unwrap();
+        let export: serde_json::Value =
+            serde_json::from_slice(&fs::read(export_path).unwrap()).unwrap();
+        assert_eq!(
+            export["players"][0]["proof"],
+            serde_json::json!(["Bot Player", "Incoming note"])
+        );
         drop(store);
         assert!(*fixture.open().snapshot() == *other.snapshot());
     }

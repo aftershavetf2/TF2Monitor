@@ -6,6 +6,32 @@ pub struct SteamID(u64);
 pub const MIN_STEAMID64: u64 = 76561197960265728;
 
 impl SteamID {
+    pub fn parse_steamid64(input: &str) -> Option<Self> {
+        let id = input.parse::<u64>().ok()?;
+        let range = MIN_STEAMID64..=MIN_STEAMID64 + u64::from(u32::MAX);
+        range.contains(&id).then_some(Self(id))
+    }
+
+    pub fn parse_steamid3(input: &str) -> Option<Self> {
+        let account = input.strip_prefix("[U:1:")?.strip_suffix(']')?;
+        Some(Self::from_account_id(account.parse().ok()?))
+    }
+
+    pub fn parse_steamid2(input: &str) -> Option<Self> {
+        let (universe, rest) = input.split_once(':')?;
+        let (parity, half_account) = rest.split_once(':')?;
+        if !matches!(universe, "STEAM_0" | "STEAM_1") || !matches!(parity, "0" | "1") {
+            return None;
+        }
+        let half_account = half_account.parse::<u32>().ok()?;
+        let account = half_account.checked_mul(2)? + u32::from(parity == "1");
+        Some(Self::from_account_id(account))
+    }
+
+    fn from_account_id(account: u32) -> Self {
+        Self(MIN_STEAMID64 + u64::from(account))
+    }
+
     pub fn from_u64(steamid64: u64) -> Self {
         Self(steamid64)
     }
