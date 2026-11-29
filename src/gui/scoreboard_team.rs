@@ -1,7 +1,6 @@
 use super::{
     account_age::add_account_age,
     colors::{TEAM_BLU_COLOR, TEAM_RED_COLOR},
-    friendship_indicators::FRIENDSHIP_ANCHOR_OFFSET,
     markings::add_reputation,
     player_class_symbol::add_player_class_symbol,
     player_tooltip::add_player_tooltip,
@@ -449,10 +448,11 @@ fn handle_player_click(app_win: &mut AppWin, steamid: SteamID, response: &egui::
 fn add_team_symbol(app_win: &mut AppWin, ui: &mut Ui, self_steamid: SteamID, player: &Player) {
     ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
         ui.horizontal(|ui| {
-            let response = add_player_class_symbol(ui, player);
+            let icon_bounds = add_player_class_symbol(ui, player);
             if app_win.app_settings.show_friendship_indicators {
-                let pos = response.rect.left_center() - egui::vec2(FRIENDSHIP_ANCHOR_OFFSET, 0.0);
-                app_win.friendship_positions.insert(player.steamid, pos);
+                app_win
+                    .friendship_positions
+                    .insert(player.steamid, icon_bounds.center());
             }
 
             if app_win

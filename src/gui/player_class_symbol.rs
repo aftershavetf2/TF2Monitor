@@ -2,10 +2,11 @@ use crate::tf2::{
     lobby::Player,
     weapon_classes::{PlayerClass, weapon_class},
 };
-use eframe::egui::{self, Align2, Color32, FontId, Image, Response, Sense, Ui};
+use eframe::egui::{self, Align2, Color32, FontId, Image, Rect, Sense, Ui};
+use eframe::emath::GuiRounding;
 
 const KILL_LOOKBACK: usize = 5;
-const SYMBOL_SIZE: f32 = 25.0;
+pub(super) const SYMBOL_SIZE: f32 = 25.0;
 
 fn inferred_class(player: &Player) -> Option<PlayerClass> {
     player
@@ -16,10 +17,11 @@ fn inferred_class(player: &Player) -> Option<PlayerClass> {
         .find_map(|kill| weapon_class(&kill.weapon))
 }
 
-/// Draw the estimated class based on the most recent unambiguous weapon.
-pub fn add_player_class_symbol(ui: &mut Ui, player: &Player) -> Response {
+/// Draw the estimated class and return the bounds used to paint its symbol.
+pub fn add_player_class_symbol(ui: &mut Ui, player: &Player) -> Rect {
     let class = inferred_class(player);
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(SYMBOL_SIZE), Sense::hover());
+    let rect = rect.round_to_pixels(ui.pixels_per_point());
     let tooltip = match class {
         Some(class) => format!("Estimated class: {class:?}\nBased on the last five kills"),
         None => "Unknown class: no unambiguous weapon in the last five kills".to_owned(),
@@ -39,7 +41,8 @@ pub fn add_player_class_symbol(ui: &mut Ui, player: &Player) -> Response {
             );
         }
     }
-    response.on_hover_text(tooltip)
+    response.on_hover_text(tooltip);
+    rect
 }
 
 fn class_icon_url(class: PlayerClass) -> &'static str {
@@ -124,14 +127,19 @@ mod tests {
         let ctx = egui::Context::default();
         super::super::theme::install(&ctx);
         ctx.add_image_loader(Arc::new(SoldierIconLoader));
+        let mut icon_bounds = Rect::NOTHING;
         let output = super::super::tests::run_ui(&ctx, Default::default(), |ui| {
-            let known = add_player_class_symbol(ui, &player(&["rocketlauncher"]));
+            ui.allocate_ui_with_layout(
+                egui::vec2(120.0, SYMBOL_SIZE),
+                egui::Layout::top_down_justified(egui::Align::Center),
+                |ui| icon_bounds = add_player_class_symbol(ui, &player(&["rocketlauncher"])),
+            );
             let unknown = add_player_class_symbol(ui, &player(&[]));
-            assert_eq!(known.rect.size(), egui::Vec2::splat(SYMBOL_SIZE));
-            assert_eq!(unknown.rect.size(), known.rect.size());
+            assert_eq!(icon_bounds.size(), egui::Vec2::splat(SYMBOL_SIZE));
+            assert_eq!(unknown.size(), icon_bounds.size());
         });
         assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.brush.is_some())
+            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.brush.is_some() && rect.rect == icon_bounds)
         }));
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "?")

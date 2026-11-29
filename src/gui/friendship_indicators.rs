@@ -1,9 +1,9 @@
+use super::player_class_symbol::SYMBOL_SIZE;
 use crate::models::AppWin;
 use eframe::egui::{Color32, Pos2, Stroke, Ui};
 
 const FRIENDSHIP_ENDPOINT_RADIUS: f32 = 3.0;
-const FRIENDSHIP_CURVE_WIDTH: f32 = 6.0;
-pub(super) const FRIENDSHIP_ANCHOR_OFFSET: f32 = FRIENDSHIP_CURVE_WIDTH + 2.0;
+const FRIENDSHIP_CURVE_WIDTH: f32 = SYMBOL_SIZE * 0.5 + 6.0;
 
 pub fn add_friendship_indicators(app_win: &mut AppWin, ui: &mut Ui) {
     let indicator_color = Color32::WHITE;
@@ -94,7 +94,7 @@ fn draw_curve(ui: &mut Ui, start_pos: Pos2, end_pos: Pos2, stroke: &Stroke, bend
 mod tests {
     use super::*;
     use crate::{
-        gui::{scoreboard::add_scoreboard, theme},
+        gui::{game_tab, theme},
         models::{
             player_profile::test_app,
             steamid::{MIN_STEAMID64, SteamID},
@@ -104,7 +104,7 @@ mod tests {
     use eframe::egui::{self, Rect, pos2};
 
     #[test]
-    fn scoreboard_friendships_bend_right_for_odd_sums_and_left_for_even_sums() {
+    fn scoreboard_friendships_center_endpoints_over_icons_and_bend_by_steam_id() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut app = test_app();
@@ -138,10 +138,36 @@ mod tests {
         };
         let output = super::super::tests::run_ui(&ctx, input, |root| {
             egui::CentralPanel::default().show(root, |ui| {
-                add_scoreboard(&mut app, ui);
-                add_friendship_indicators(&mut app, ui);
+                game_tab::show(&mut app, ui);
             });
         });
+
+        let mut class_centers: Vec<_> = output
+            .shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, shape)| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "?" => {
+                    Some((index, text.galley.rect.center() + text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .collect();
+        class_centers.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        assert_eq!(class_centers.len(), 5);
+        for (offset, (icon_index, icon_center)) in [0, 1, 2, 4].into_iter().zip(class_centers) {
+            let anchor = app.friendship_positions[&id(offset)];
+            assert!(anchor.distance(icon_center) <= 1.0);
+            let shapes_above_icon = &output.shapes[icon_index + 1..];
+            assert!(shapes_above_icon.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(circle)
+                    if circle.center == anchor && circle.radius == FRIENDSHIP_ENDPOINT_RADIUS)
+            }));
+            assert!(shapes_above_icon.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::LineSegment { points, .. }
+                    if points.iter().any(|point| point.distance(anchor) < 0.01))
+            }));
+        }
 
         for (first, second, direction) in [(0, 1, 1.0), (2, 4, -1.0)] {
             let start = app.friendship_positions[&id(first)];
@@ -159,7 +185,7 @@ mod tests {
                     }
                 }
             }
-            assert!(greatest_bend > FRIENDSHIP_ENDPOINT_RADIUS);
+            assert!(greatest_bend >= SYMBOL_SIZE * 0.5 + FRIENDSHIP_ENDPOINT_RADIUS);
         }
     }
 
