@@ -18,6 +18,8 @@ use eframe::egui::{
 const COLUMN_SPACING: f32 = 7.0;
 const TEAM_SIDE_MARGIN_PX: f32 = 8.0;
 const ROW_SIDE_PADDING_PX: f32 = 2.0;
+const PLAYER_COLUMN_MAX_FRACTION: f32 = 0.25;
+const INFO_COLUMN_RESERVED_WIDTH: f32 = 40.0;
 const KILLS_COLUMN_MIN_WIDTH: f32 = 50.0;
 const DEATHS_COLUMN_MIN_WIDTH: f32 = 50.0;
 const HOURS_COLUMN_MIN_WIDTH: f32 = 60.0;
@@ -65,10 +67,10 @@ fn show_team_scoreboard(
             .num_columns(num_columns)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = COLUMN_SPACING;
-                let info_width =
+                let column_widths =
                     show_scoreboard_header(ui, &app_win.app_settings, team_right, outer_bounds);
                 for (index, player) in players.iter().enumerate() {
-                    show_player_row(app_win, ui, player, index + 1, info_width, outer_bounds);
+                    show_player_row(app_win, ui, player, index + 1, column_widths, outer_bounds);
                 }
                 show_empty_rows(ui, players.len(), num_columns, outer_bounds);
             })
@@ -102,22 +104,30 @@ fn show_team_totals(ui: &mut Ui, players: &[&Player], show_crits: bool) {
     });
 }
 
-/// Draw the headers after measuring the row and return the space for the Info column.
+#[derive(Clone, Copy)]
+struct WrappingColumnWidths {
+    player: f32,
+    info: f32,
+}
+
+/// Draw the headers after measuring the row and determine the space for wrapping cells.
 fn show_scoreboard_header(
     ui: &mut Ui,
     settings: &AppSettings,
     team_right: f32,
     outer_bounds: egui::Rect,
-) -> f32 {
+) -> WrappingColumnWidths {
     let header_top = ui.cursor().top();
     let header_background = ui.painter().add(egui::Shape::Noop);
     let mut headings = Vec::new();
     ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
         header_label(ui, &mut headings, "");
     });
-    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+    let player_left = ui.cursor().left();
+    let player_heading = ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
         header_label(ui, &mut headings, "Player");
     });
+    let measured_player_width = ui.cursor().left() - player_left - COLUMN_SPACING;
     ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
         ui.set_min_width(KILLS_COLUMN_MIN_WIDTH);
         header_label(ui, &mut headings, "Kills");
@@ -147,7 +157,13 @@ fn show_scoreboard_header(
         });
     }
     // Keep weapons and reputation within this team's remaining space.
-    let info_width = (team_right - ui.cursor().left()).max(0.0);
+    let remaining_width = team_right - ui.cursor().left();
+    let info_width = remaining_width.max(0.0);
+    // Grid advances by the measured column widths from the previous pass.
+    // Add back the Player width to budget for it without squeezing the Info column.
+    let player_width = (remaining_width + measured_player_width - INFO_COLUMN_RESERVED_WIDTH)
+        .min(outer_bounds.width() * PLAYER_COLUMN_MAX_FRACTION)
+        .max(player_heading.response.rect.width());
     wrapped_cell(ui, info_width, |ui| {
         header_label(ui, &mut headings, "Info")
             .on_hover_text("Last weapon used, bans, flags, and TF2BD list matches");
@@ -168,7 +184,10 @@ fn show_scoreboard_header(
             ),
         );
     }
-    info_width
+    WrappingColumnWidths {
+        player: player_width,
+        info: info_width,
+    }
 }
 
 fn show_player_row(
@@ -176,13 +195,13 @@ fn show_player_row(
     ui: &mut Ui,
     player: &Player,
     row_index: usize,
-    info_width: f32,
+    column_widths: WrappingColumnWidths,
     outer_bounds: egui::Rect,
 ) {
     let row_top = ui.cursor().top();
     let background = ui.painter().add(egui::Shape::Noop);
     add_team_symbol(app_win, ui, app_win.self_steamid, player);
-    add_player_name(app_win, ui, player);
+    add_player_name(app_win, ui, player, column_widths.player);
 
     show_kills(ui, player, app_win.app_settings.show_crits);
     show_deaths(ui, player, app_win.app_settings.show_crits);
@@ -217,7 +236,7 @@ fn show_player_row(
         });
     }
 
-    show_player_info(app_win, ui, player, info_width);
+    show_player_info(app_win, ui, player, column_widths.info);
 
     end_padded_row(
         ui,
@@ -383,7 +402,7 @@ fn wrapped_cell(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player) {
+fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player, max_width: f32) {
     // Player icon and name
     ui.horizontal(|ui| {
         ui.push_id(player.steamid.to_u64(), |ui| {
@@ -401,11 +420,13 @@ fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player) {
                     ui.style_mut().visuals.override_text_color = marked_color;
                 }
 
+                let column_right = ui.cursor().left() + max_width;
                 show_player_avatar(app_win, ui, player);
 
-                // Player name and hover tooltip
+                let name_width = (column_right - ui.cursor().left()).max(1.0);
+                let label = wrapped_player_name(ui, player, name_width);
                 let response = ui
-                    .colored_label(player_name_color(player), player.name.clone())
+                    .add(label)
                     .on_hover_cursor(CursorIcon::Default)
                     .on_hover_ui_at_pointer(|ui| {
                         add_player_tooltip(ui, player, &app_win.tf2bd_lists)
@@ -415,6 +436,17 @@ fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player) {
             });
         });
     });
+}
+
+fn wrapped_player_name(ui: &Ui, player: &Player, max_width: f32) -> egui::Label {
+    let job = LayoutJob::simple(
+        player.name.clone(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        player_name_color(player),
+        max_width,
+    );
+    // Pass a galley so Label uses the column's width even during Grid's sizing pass.
+    egui::Label::new(ui.painter().layout_job(job))
 }
 
 fn show_player_avatar(app_win: &mut AppWin, ui: &mut Ui, player: &Player) {
@@ -477,6 +509,8 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
+    const LONG_PLAYER_NAME: &str = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+
     #[test]
     fn team_grids_fill_their_columns_with_each_optional_column_combination() {
         let settings = AppSettings::default();
@@ -512,6 +546,9 @@ mod tests {
                             if frame == 3 {
                                 assert_centered_headings(&output);
                                 assert_full_width_stripes(&output, &bounds, ctx.pixels_per_point());
+                                if count > 0 && width == 1000.0 {
+                                    assert_player_names_wrap_when_needed(&output);
+                                }
                                 if count > 0 && app.app_settings.show_weapons && width == 1000.0 {
                                     assert_weapon_wraps_and_badges_stay_intact(&output);
                                 }
@@ -536,7 +573,11 @@ mod tests {
         let older_account = now - jiff::SignedDuration::from_hours(3650 * 24);
         (0..12)
             .map(|index| Player {
-                name: format!("Player {index}"),
+                name: if index == 0 {
+                    LONG_PLAYER_NAME.to_owned()
+                } else {
+                    format!("Player {index}")
+                },
                 steamid: SteamID::from_u64(index + 1),
                 team: Team::Blue,
                 account_age: match index % 4 {
@@ -693,6 +734,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_player_names_wrap_when_needed(output: &egui::FullOutput) {
+        let mut long_names = 0;
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                match text.galley.text() {
+                    LONG_PLAYER_NAME => {
+                        assert!(text.galley.rows.len() > 1);
+                        assert!(!text.galley.elided);
+                        let name_rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(output.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, egui::Shape::Rect(row)
+                                if row.fill == super::super::theme::TABLE_ROW_DARK
+                                    && row.rect.contains_rect(name_rect))
+                        }));
+                        long_names += 1;
+                    }
+                    "Player 1" => assert_eq!(text.galley.rows.len(), 1),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(long_names, 2);
     }
 
     fn assert_weapon_wraps_and_badges_stay_intact(output: &egui::FullOutput) {
