@@ -799,17 +799,17 @@ mod tests {
         assert!(report.contains("CHAT [Team] Alice: Hej (Translation: Hello there)\n"));
         assert_eq!(report.matches("(Translation:").count(), 1);
         assert!(report.contains(concat!(
-            "Kills Deaths  Player      Estimated Class\n",
-            "    2      0  Alice       Soldier\n\nRED\n",
-            "Kills Deaths  Player      Estimated Class\n",
-            "    0      2  Bob (left)  Unknown\n",
+            "Kills  Crit Kills  Deaths  Crit Deaths  Player      Estimated Class\n",
+            "    2           1       0            0  Alice       Soldier\n\nRED\n",
+            "Kills  Crit Kills  Deaths  Crit Deaths  Player      Estimated Class\n",
+            "    0           0       2            1  Bob (left)  Unknown\n",
         )));
         assert!(reports[1].contains("(Disconnected)"));
         assert!(!reports[1].contains("SourceBans"));
         assert!(!reports[1].contains("TF2BD"));
         assert!(reports[1].contains("CHAT [Team] Alice: Hej\n"));
         assert!(!reports[1].contains("(Translation:"));
-        assert!(reports[1].contains("    0      1  Alice   Unknown\n"));
+        assert!(reports[1].contains("    0           0       1            0  Alice   Unknown\n"));
         assert!(reports[0].contains("(TF2Monitor exited)"));
         assert!(reports[0].contains("CHAT Alice: Tack (Translation: Thanks)\n"));
         assert!(reports[0].contains("CHAT Alice: Last line\n"));

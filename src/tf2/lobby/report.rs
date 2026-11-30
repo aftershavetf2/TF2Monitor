@@ -39,18 +39,26 @@ struct ReportPlayer {
     name: String,
     team: Team,
     kills: u32,
+    crit_kills: u32,
     deaths: u32,
+    crit_deaths: u32,
     recent_kill_weapons: VecDeque<String>,
     reputation: Option<Reputation>,
 }
 
 impl ReportPlayer {
-    fn record_kill(&mut self, weapon: &str) {
+    fn record_kill(&mut self, weapon: &str, crit: bool) {
         self.kills += 1;
+        self.crit_kills += u32::from(crit);
         if self.recent_kill_weapons.len() == CLASS_KILL_LOOKBACK {
             self.recent_kill_weapons.pop_front();
         }
         self.recent_kill_weapons.push_back(weapon.to_owned());
+    }
+
+    fn record_death(&mut self, crit: bool) {
+        self.deaths += 1;
+        self.crit_deaths += u32::from(crit);
     }
 }
 
@@ -136,10 +144,10 @@ impl LobbyReport {
                 crit,
             } => {
                 if let Some(player) = self.unique_present_player(killer) {
-                    player.record_kill(weapon);
+                    player.record_kill(weapon, *crit);
                 }
                 if let Some(player) = self.unique_present_player(victim) {
-                    player.deaths += 1;
+                    player.record_death(*crit);
                 }
                 let crit = if *crit { " (crit)" } else { "" };
                 format!(
@@ -151,7 +159,7 @@ impl LobbyReport {
             }
             LogLine::Suicide { name } => {
                 if let Some(player) = self.unique_present_player(name) {
-                    player.deaths += 1;
+                    player.record_death(false);
                 }
                 format!("DEATH {} died by suicide", one_line(name))
             }
@@ -309,7 +317,7 @@ impl LobbyReport {
             }
             writeln!(
                 out,
-                "\n{title}\nKills Deaths  {player_heading:<name_width$}  Estimated Class"
+                "\n{title}\nKills  Crit Kills  Deaths  Crit Deaths  {player_heading:<name_width$}  Estimated Class"
             )?;
             for (player, name) in team_rows {
                 let class =
@@ -317,8 +325,8 @@ impl LobbyReport {
                         .map_or("Unknown", PlayerClass::name);
                 writeln!(
                     out,
-                    "{:>5} {:>6}  {name:<name_width$}  {class}",
-                    player.kills, player.deaths
+                    "{:>5}  {:>10}  {:>6}  {:>11}  {name:<name_width$}  {class}",
+                    player.kills, player.crit_kills, player.deaths, player.crit_deaths
                 )?;
             }
         }
