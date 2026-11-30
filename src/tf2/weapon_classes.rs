@@ -11,6 +11,8 @@
 
 use std::{collections::HashMap, sync::LazyLock};
 
+pub const CLASS_KILL_LOOKBACK: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlayerClass {
     Scout,
@@ -22,6 +24,33 @@ pub enum PlayerClass {
     Medic,
     Sniper,
     Spy,
+}
+
+impl PlayerClass {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Scout => "Scout",
+            Self::Soldier => "Soldier",
+            Self::Pyro => "Pyro",
+            Self::Demoman => "Demoman",
+            Self::Heavy => "Heavy",
+            Self::Engineer => "Engineer",
+            Self::Medic => "Medic",
+            Self::Sniper => "Sniper",
+            Self::Spy => "Spy",
+        }
+    }
+}
+
+/// Returns the newest unambiguous class among the last five kill weapons.
+/// Weapons are ordered from oldest to newest.
+pub fn infer_player_class<'a>(
+    weapons: impl DoubleEndedIterator<Item = &'a str>,
+) -> Option<PlayerClass> {
+    weapons
+        .rev()
+        .take(CLASS_KILL_LOOKBACK)
+        .find_map(weapon_class)
 }
 
 /// Returns a class only when the kill weapon identifies it unambiguously.
@@ -270,6 +299,7 @@ static WEAPON_CLASSES: LazyLock<HashMap<&str, &[PlayerClass]>> = LazyLock::new(|
                 "bottle",
                 "cannon",
                 "claidheamohmor",
+                "demokatana",
                 "demoshield",
                 "grenadelauncher",
                 "headtaker",
@@ -341,10 +371,7 @@ static WEAPON_CLASSES: LazyLock<HashMap<&str, &[PlayerClass]>> = LazyLock::new(|
         // are shared by the Righteous Bison and Pomson 6000.
         (&[Sniper, Engineer], &["tf_projectile_arrow"]),
         (&[Soldier, Engineer], &["tf_projectile_energy_ring"]),
-        (
-            &[Soldier, Demoman],
-            &["demokatana", "katana", "paintrain", "parachute"],
-        ),
+        (&[Soldier, Demoman], &["katana", "paintrain", "parachute"]),
         (&[Scout, Engineer], &["maxgun", "pistol", "the_capper"]),
         (&[Soldier, Pyro], &["reserve_shooter"]),
         (
@@ -413,6 +440,7 @@ mod tests {
             ("rocketlauncher", Soldier),
             ("flamethrower", Pyro),
             ("iron_bomber", Demoman),
+            ("demokatana", Demoman),
             ("minigun", Heavy),
             ("wrench", Engineer),
             ("crusaders_crossbow", Medic),
@@ -428,7 +456,7 @@ mod tests {
         assert!(weapon_class("shotgun").is_none());
         assert_eq!(weapon_class("pistol"), None);
         assert!(weapon_class("panic_attack").is_none());
-        assert_eq!(weapon_class("demokatana"), None);
+        assert_eq!(weapon_class("katana"), None);
         assert!(weapon_class("fryingpan").is_none());
         assert!(weapon_class("golden_fryingpan").is_none());
         assert!(weapon_class("saxxy").is_none());

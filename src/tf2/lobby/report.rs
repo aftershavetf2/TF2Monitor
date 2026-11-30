@@ -1,8 +1,11 @@
-use super::{Player, Team, player_attribute_description};
+use super::{LobbyChat, Player, Team, player_attribute_description};
 use crate::{
     models::{player_markings::MarkingsSnapshot, steamid::SteamID},
     reputation::Reputation,
-    tf2::logfile::{LogLine, MatchmakingIds},
+    tf2::{
+        logfile::{LogLine, MatchmakingIds},
+        weapon_classes::{CLASS_KILL_LOOKBACK, PlayerClass, infer_player_class},
+    },
     tf2bd::{models::PlayerAttribute, player_lists::ListMatches},
 };
 use jiff::{
@@ -11,7 +14,7 @@ use jiff::{
 };
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, BufWriter, Write},
     net::SocketAddr,
@@ -27,6 +30,8 @@ pub(super) struct LobbyReport {
     players: HashMap<SteamID, ReportPlayer>,
     present: HashSet<SteamID>,
     timeline: Vec<(Timestamp, String)>,
+    // Pair each live chat row with its timeline row until the lobby is cleared.
+    chat_rows: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -35,7 +40,18 @@ struct ReportPlayer {
     team: Team,
     kills: u32,
     deaths: u32,
+    recent_kill_weapons: VecDeque<String>,
     reputation: Option<Reputation>,
+}
+
+impl ReportPlayer {
+    fn record_kill(&mut self, weapon: &str) {
+        self.kills += 1;
+        if self.recent_kill_weapons.len() == CLASS_KILL_LOOKBACK {
+            self.recent_kill_weapons.pop_front();
+        }
+        self.recent_kill_weapons.push_back(weapon.to_owned());
+    }
 }
 
 impl LobbyReport {
@@ -49,6 +65,7 @@ impl LobbyReport {
             players: HashMap::new(),
             present: HashSet::new(),
             timeline: Vec::new(),
+            chat_rows: Vec::new(),
         }
     }
 
@@ -86,18 +103,32 @@ impl LobbyReport {
         }
     }
 
+    pub fn record_chat(&mut self, at: Timestamp, chat: &LobbyChat, lobby_row: Option<usize>) {
+        if let Some(row) = lobby_row {
+            self.chat_rows.push((row, self.timeline.len()));
+        }
+        let dead = if chat.dead { " [Dead]" } else { "" };
+        let team = if chat.team { " [Team]" } else { "" };
+        let name = one_line(&chat.player_name);
+        let message = one_line(&chat.message);
+        self.timeline
+            .push((at, format!("CHAT{dead}{team} {name}: {message}")));
+    }
+
+    pub fn capture_chat_translations(&mut self, chat: &[LobbyChat]) {
+        for (lobby_row, timeline_row) in self.chat_rows.drain(..) {
+            if let Some(translation) = chat
+                .get(lobby_row)
+                .and_then(|message| message.translated_message.as_deref())
+            {
+                let (_, event) = &mut self.timeline[timeline_row];
+                event.push_str(&format!(" (Translation: {})", one_line(translation)));
+            }
+        }
+    }
+
     pub fn record_console(&mut self, at: Timestamp, line: &LogLine) {
         let event = match line {
-            LogLine::Chat {
-                name,
-                message,
-                dead,
-                team,
-            } => {
-                let dead = if *dead { " [Dead]" } else { "" };
-                let team = if *team { " [Team]" } else { "" };
-                format!("CHAT{dead}{team} {}: {}", one_line(name), one_line(message))
-            }
             LogLine::Kill {
                 killer,
                 victim,
@@ -105,7 +136,7 @@ impl LobbyReport {
                 crit,
             } => {
                 if let Some(player) = self.unique_present_player(killer) {
-                    player.kills += 1;
+                    player.record_kill(weapon);
                 }
                 if let Some(player) = self.unique_present_player(victim) {
                     player.deaths += 1;
@@ -157,7 +188,7 @@ impl LobbyReport {
         self.timeline.sort_by_key(|(at, _)| *at);
         let mut content = Vec::new();
         self.write_report(&mut content, ended_at, reason, &zone, markings, lists)?;
-        let date = zone.to_datetime(self.started_at).date();
+        let start = zone.to_datetime(self.started_at).strftime("%Y-%m-%d %H%M");
         let map: String = self
             .map
             .as_deref()
@@ -172,7 +203,7 @@ impl LobbyReport {
                 }
             })
             .collect();
-        write_unique_report(directory, &format!("{date} {map}"), &content).map(Some)
+        write_unique_report(directory, &format!("{start} {map}"), &content).map(Some)
     }
 
     fn write_report(
@@ -228,7 +259,14 @@ impl LobbyReport {
             )?;
         }
 
-        writeln!(out, "\nFINAL SCOREBOARD (observed kills and deaths)")?;
+        self.write_scoreboard(&mut out, players)
+    }
+
+    fn write_scoreboard(
+        &self,
+        out: &mut impl Write,
+        mut players: Vec<(&SteamID, &ReportPlayer)>,
+    ) -> io::Result<()> {
         players.sort_by_key(|(id, player)| {
             (
                 Reverse(player.kills),
@@ -237,32 +275,50 @@ impl LobbyReport {
                 id.to_u64(),
             )
         });
+        let rows: Vec<_> = players
+            .into_iter()
+            .map(|(id, player)| {
+                let mut name = one_line(&player.name);
+                if !self.present.contains(id) {
+                    name.push_str(" (left)");
+                }
+                (player, name)
+            })
+            .collect();
+        let player_heading = "Player";
+        let name_width = rows
+            .iter()
+            .map(|(_, name)| name.chars().count())
+            .max()
+            .unwrap_or_default()
+            .max(player_heading.len());
+
+        writeln!(out, "\nFINAL SCOREBOARD (observed kills and deaths)")?;
         for (team, title) in [
             (Team::Blue, "BLU"),
             (Team::Red, "RED"),
             (Team::Spec, "Spectators"),
             (Team::Unknown, "Unknown team"),
         ] {
-            let mut rows = players
+            let mut team_rows = rows
                 .iter()
-                .filter(|(_, player)| player.team == team)
+                .filter(|(player, _)| player.team == team)
                 .peekable();
-            if rows.peek().is_none() && matches!(team, Team::Spec | Team::Unknown) {
+            if team_rows.peek().is_none() && matches!(team, Team::Spec | Team::Unknown) {
                 continue;
             }
-            writeln!(out, "\n{title}\nKills Deaths  Player")?;
-            for &(id, player) in rows {
-                let status = if self.present.contains(id) {
-                    ""
-                } else {
-                    " (left)"
-                };
+            writeln!(
+                out,
+                "\n{title}\nKills Deaths  {player_heading:<name_width$}  Estimated Class"
+            )?;
+            for (player, name) in team_rows {
+                let class =
+                    infer_player_class(player.recent_kill_weapons.iter().map(String::as_str))
+                        .map_or("Unknown", PlayerClass::name);
                 writeln!(
                     out,
-                    "{:>5} {:>6}  {}{status}",
-                    player.kills,
-                    player.deaths,
-                    one_line(&player.name)
+                    "{:>5} {:>6}  {name:<name_width$}  {class}",
+                    player.kills, player.deaths
                 )?;
             }
         }

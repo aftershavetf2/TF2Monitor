@@ -64,7 +64,7 @@ impl ChatTranslation {
         }
     }
 
-    fn receive_translation(&mut self, lobby: &mut Lobby) {
+    pub(super) fn receive_translation(&mut self, lobby: &mut Lobby) {
         let Some(worker) = &mut self.worker else {
             return;
         };

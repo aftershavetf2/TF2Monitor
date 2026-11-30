@@ -1,20 +1,14 @@
 use crate::tf2::{
     lobby::Player,
-    weapon_classes::{PlayerClass, weapon_class},
+    weapon_classes::{PlayerClass, infer_player_class},
 };
 use eframe::egui::{self, Align2, Color32, FontId, Image, Rect, Sense, Ui};
 use eframe::emath::GuiRounding;
 
-const KILL_LOOKBACK: usize = 5;
 pub(super) const SYMBOL_SIZE: f32 = 25.0;
 
 fn inferred_class(player: &Player) -> Option<PlayerClass> {
-    player
-        .kills_with
-        .iter()
-        .rev()
-        .take(KILL_LOOKBACK)
-        .find_map(|kill| weapon_class(&kill.weapon))
+    infer_player_class(player.kills_with.iter().map(|kill| kill.weapon.as_str()))
 }
 
 /// Draw the estimated class and return the bounds used to paint its symbol.
@@ -23,7 +17,10 @@ pub fn add_player_class_symbol(ui: &mut Ui, player: &Player) -> Rect {
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(SYMBOL_SIZE), Sense::hover());
     let rect = rect.round_to_pixels(ui.pixels_per_point());
     let tooltip = match class {
-        Some(class) => format!("Estimated class: {class:?}\nBased on the last five kills"),
+        Some(class) => format!(
+            "Estimated class: {}\nBased on the last five kills",
+            class.name()
+        ),
         None => "Unknown class: no unambiguous weapon in the last five kills".to_owned(),
     };
     response

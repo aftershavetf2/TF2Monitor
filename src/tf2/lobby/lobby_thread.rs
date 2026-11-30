@@ -360,7 +360,16 @@ impl LobbyThread {
                     message,
                     dead,
                     team,
-                } => self.chat(name, message, dead, team),
+                } => self.chat(
+                    at,
+                    LobbyChat {
+                        player_name: name,
+                        message,
+                        dead,
+                        team,
+                        ..Default::default()
+                    },
+                ),
             }
         }
     }
@@ -382,9 +391,14 @@ impl LobbyThread {
     }
 
     fn finish_report(&mut self, at: Timestamp, reason: &str) {
-        let Some(report) = self.report.take() else {
+        let Some(mut report) = self.report.take() else {
             return;
         };
+        let mut lobby = self.shared_lobby.get();
+        self.chat_translation.receive_translation(&mut lobby);
+        report.capture_chat_translations(&lobby.chat);
+        self.shared_lobby.set(lobby);
+
         let (markings, lists) = {
             let bus = self.bus.lock().unwrap();
             (Arc::clone(&bus.markings), bus.tf2bd_matches.clone())
@@ -463,6 +477,10 @@ impl LobbyThread {
         log::info!("*** Creating new lobby ***");
 
         let mut lobby = self.shared_lobby.get();
+        if let Some(report) = &mut self.report {
+            self.chat_translation.receive_translation(&mut lobby);
+            report.capture_chat_translations(&lobby.chat);
+        }
         let now = Timestamp::now();
 
         lobby.creation_date = now;
@@ -571,26 +589,19 @@ impl LobbyThread {
         self.shared_lobby.set(lobby);
     }
 
-    fn chat(&mut self, name: String, message: String, dead: bool, team: bool) {
+    fn chat(&mut self, at: Timestamp, mut chat: LobbyChat) {
         let mut lobby = self.shared_lobby.get();
-
-        let steamid = {
-            if let Some(player) = lobby.get_player(Some(name.as_str()), None) {
-                player.steamid
-            } else {
-                log::warn!("Player not found: '{}'", name);
-                return;
-            }
+        let player = lobby.get_player(Some(&chat.player_name), None);
+        if let Some(report) = &mut self.report {
+            report.record_chat(at, &chat, player.map(|_| lobby.chat.len()));
+        }
+        let Some(player) = player else {
+            log::warn!("Player not found: '{}'", chat.player_name);
+            return;
         };
-
-        lobby.chat.push(LobbyChat {
-            steamid,
-            player_name: name,
-            message: message.trim().to_string(),
-            translated_message: None,
-            dead,
-            team,
-        });
+        chat.steamid = player.steamid;
+        chat.message = chat.message.trim().to_string();
+        lobby.chat.push(chat);
 
         self.shared_lobby.set(lobby);
     }
@@ -692,6 +703,7 @@ mod tests {
         send(&mut worker, "Map: workshop/pl_example.ugc123");
         roster(&mut worker, vec![alice.clone(), bob.clone()]);
         send(&mut worker, "Alice killed Bob with rocketlauncher. (crit)");
+        send(&mut worker, "Alice killed Bob with shotgun.");
         roster(&mut worker, vec![alice.clone()]);
         app.bus
             .lock()
@@ -717,6 +729,12 @@ mod tests {
             }));
         worker.process_steamapi_bus();
         send(&mut worker, "(TEAM) Unknown player :  Hello");
+        send(&mut worker, "(TEAM) Alice :  Hej");
+        send(&mut worker, "(TEAM) Alice :  Hej");
+        let mut lobby = app.shared_lobby.get();
+        lobby.chat[1].translated_message = Some("Hello\nthere".into());
+        app.shared_lobby.set(lobby);
+        worker.matchmaking_lobby_created();
         send(&mut worker, "Map: workshop/pl_example.ugc123");
         roster(&mut worker, vec![alice.clone()]);
         app.bus
@@ -730,9 +748,14 @@ mod tests {
             }));
         worker.process_steamapi_bus();
         send(&mut worker, "Alice suicided.");
+        send(&mut worker, "(TEAM) Alice :  Hej");
         send(&mut worker, "Disconnect: Client disconnect.");
         send(&mut worker, "Map: cp_process_final");
         roster(&mut worker, vec![alice]);
+        send(&mut worker, "Alice :  Tack");
+        let mut lobby = app.shared_lobby.get();
+        lobby.chat[0].translated_message = Some("Thanks".into());
+        app.shared_lobby.set(lobby);
         app.bus
             .lock()
             .unwrap()
@@ -752,15 +775,15 @@ mod tests {
             .map(|path| fs::read_to_string(path).unwrap())
             .collect();
         let report = &reports[2];
-        assert!(
-            paths[2]
-                .to_string_lossy()
-                .ends_with(" workshop_pl_example.ugc123.txt")
+        let start = TimeZone::system().to_datetime(at);
+        let stamp = format!("{} {:02}{:02}", start.date(), start.hour(), start.minute());
+        assert_eq!(
+            paths[2].file_name().unwrap(),
+            format!("{stamp} workshop_pl_example.ugc123.txt").as_str()
         );
-        assert!(
-            paths[1]
-                .to_string_lossy()
-                .ends_with(" workshop_pl_example.ugc123 (2).txt")
+        assert_eq!(
+            paths[1].file_name().unwrap(),
+            format!("{stamp} workshop_pl_example.ugc123 (2).txt").as_str()
         );
         assert!(report.contains("Server: 192.0.2.10:27015"));
         assert!(report.contains("Valve lobby ID: 3\nValve match ID: 2"));
@@ -772,15 +795,24 @@ mod tests {
         assert!(report.contains("KILL  Alice > Bob with rocketlauncher (crit)"));
         assert!(report.contains("LEAVE Bob"));
         assert!(report.contains("CHAT [Team] Unknown player: Hello"));
-        assert!(report.contains(
-            "    1      0  Alice\n\nRED\nKills Deaths  Player\n    0      1  Bob (left)"
-        ));
+        assert!(report.contains("CHAT [Team] Alice: Hej\n"));
+        assert!(report.contains("CHAT [Team] Alice: Hej (Translation: Hello there)\n"));
+        assert_eq!(report.matches("(Translation:").count(), 1);
+        assert!(report.contains(concat!(
+            "Kills Deaths  Player      Estimated Class\n",
+            "    2      0  Alice       Soldier\n\nRED\n",
+            "Kills Deaths  Player      Estimated Class\n",
+            "    0      2  Bob (left)  Unknown\n",
+        )));
         assert!(reports[1].contains("(Disconnected)"));
         assert!(!reports[1].contains("SourceBans"));
         assert!(!reports[1].contains("TF2BD"));
-        assert!(reports[1].contains("    0      1  Alice"));
+        assert!(reports[1].contains("CHAT [Team] Alice: Hej\n"));
+        assert!(!reports[1].contains("(Translation:"));
+        assert!(reports[1].contains("    0      1  Alice   Unknown\n"));
         assert!(reports[0].contains("(TF2Monitor exited)"));
-        assert!(reports[0].contains("CHAT Alice: Last line"));
+        assert!(reports[0].contains("CHAT Alice: Tack (Translation: Thanks)\n"));
+        assert!(reports[0].contains("CHAT Alice: Last line\n"));
         assert!(!reports[0].contains("Server: "));
         fs::remove_dir_all(directory).unwrap();
     }
