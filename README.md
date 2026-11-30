@@ -8,6 +8,10 @@ An application to be run along when you are playing Team Fortress 2.
 - Flag players and add personal notes. TF2Monitor saves both in `player-markings.json` and migrates existing markings and notes automatically. Use the File menu to import or export a JSON backup.
 - Automatically votekick cheaters and bots (configurable in settings)
 
+## Lobby reports
+
+TF2Monitor saves a text report in `lobbies/` when you change maps, disconnect, or close TF2Monitor normally. Each report includes the players seen, SteamHistory links, available SourceBans and TF2BD information, a timeline, and observed kills and deaths by team. Reports stay on your machine and include the chat visible to your TF2 client.
+
 # Screenshot
 
 ## Scoreboard tab

@@ -10,18 +10,22 @@ use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::mpsc;
 use std::thread;
-use thread::sleep;
 
 /// Start the logfile watcher thread to run in the background
-pub fn start(settings: &AppSettings, bus: &Arc<Mutex<AppBus>>) -> thread::JoinHandle<()> {
+pub fn start(
+    settings: &AppSettings,
+    bus: &Arc<Mutex<AppBus>>,
+    stop: mpsc::Receiver<()>,
+) -> thread::JoinHandle<()> {
     let mut watcher = LogfileWatcher {
         filename: settings.log_filename.clone(),
         last_pos: 0,
         bus: Arc::clone(bus),
     };
 
-    thread::spawn(move || watcher.run())
+    thread::spawn(move || watcher.run(stop))
 }
 
 pub struct LogfileWatcher {
@@ -32,7 +36,7 @@ pub struct LogfileWatcher {
 }
 
 impl LogfileWatcher {
-    pub fn run(&mut self) {
+    fn run(&mut self, stop: mpsc::Receiver<()>) {
         let parser = LogLineParser::default();
         log::info!(
             "Logfile watcher started. Will monitor file: {}",
@@ -41,9 +45,19 @@ impl LogfileWatcher {
 
         self.goto_last_pos();
 
-        loop {
-            sleep(LOGFILE_LOOP_DELAY);
-
+        let mut delay = LOGFILE_LOOP_DELAY;
+        while matches!(
+            stop.recv_timeout(delay),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            self.process_new_data(&parser);
+            delay = if Path::new(&self.filename).exists() {
+                LOGFILE_LOOP_DELAY
+            } else {
+                LOGFILE_FILE_NOT_EXIST_DELAY
+            };
+        }
+        if Path::new(&self.filename).exists() {
             self.process_new_data(&parser);
         }
     }
@@ -68,7 +82,6 @@ impl LogfileWatcher {
                 "TF2 console.log file does not exist (yet?), or wrong path? Waiting a bit... Filename: {}",
                 self.filename
             );
-            sleep(LOGFILE_FILE_NOT_EXIST_DELAY);
             return;
         }
 
@@ -78,7 +91,7 @@ impl LogfileWatcher {
             let lines: Vec<&str> = new_data.lines().collect();
             log::debug!("Got {} new lines in the logfile", lines.len());
             for line in lines {
-                let msg = parser.parse_line(line);
+                let msg = parser.parse_event(line);
                 if let Some(msg) = msg {
                     let mut bus = self.bus.lock().unwrap();
                     bus.send_logline(msg);
@@ -113,10 +126,11 @@ impl LogfileWatcher {
         let mut buf: Vec<u8> = vec![0; buf_size];
         file.read_exact(&mut buf)?;
 
-        let s = String::from_utf8_lossy(&buf).to_string();
-
-        self.last_pos += buf_size as u64;
-
-        Ok(s)
+        let complete = buf
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |index| index + 1);
+        self.last_pos += complete as u64;
+        Ok(String::from_utf8_lossy(&buf[..complete]).into_owned())
     }
 }

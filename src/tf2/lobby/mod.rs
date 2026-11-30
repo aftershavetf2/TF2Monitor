@@ -1,6 +1,7 @@
 mod chat_translation;
 pub mod friendships;
 pub mod lobby_thread;
+mod report;
 pub mod shared_lobby;
 mod translator;
 

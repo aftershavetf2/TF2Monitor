@@ -1,4 +1,5 @@
-use super::LogLine;
+use super::{ConsoleEvent, LogLine, MatchmakingIds};
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use regex::Regex;
 
 pub struct LogLineParser {
@@ -25,21 +26,35 @@ impl LogLineParser {
             chat_rx: Regex::new(r"^(.+?) :  (.+)$").unwrap(),
 
             differing_lobby_rx: Regex::new(concat!(
-                r"^Differing lobby received\. Lobby: \[A:1:\d+:\d+\]/Match\d+/Lobby\d+",
+                r"^Differing lobby received\. Lobby: \[A:1:\d+:\d+\]/Match(\d+)/Lobby(\d+)",
                 r" CurrentlyAssigned: (?:\[A:1:\d+:\d+\]|\[I:0:0\])/Match\d+/Lobby\d+",
                 r"(?: ConnectedToMatchServer: [01] HasLobby: [01] AssignedMatchEnded: [01])?$",
             ))
             .unwrap(),
-            map_loaded_rx: Regex::new(r"^Map: [A-Za-z0-9_./-]+$").unwrap(),
+            map_loaded_rx: Regex::new(r"^Map: ([A-Za-z0-9_./-]+)$").unwrap(),
         }
     }
 
-    pub fn parse_line(&self, line: &str) -> Option<LogLine> {
-        let line = match self.timestamped_line_rx.find(line) {
-            Some(timestamp) => &line[timestamp.end()..],
-            None => line,
-        };
+    pub fn parse_event(&self, line: &str) -> Option<ConsoleEvent> {
+        let (prefix, body) = self
+            .timestamped_line_rx
+            .find(line)
+            .map_or(("", line), |prefix| line.split_at(prefix.end()));
+        let line = self.parse_body(body)?;
+        let at = prefix
+            .strip_suffix(": ")
+            .and_then(|value| DateTime::strptime("%m/%d/%Y - %H:%M:%S", value).ok())
+            .and_then(|local| TimeZone::system().to_timestamp(local).ok())
+            .unwrap_or_else(Timestamp::now);
+        Some(ConsoleEvent { at, line })
+    }
 
+    #[cfg(test)]
+    pub fn parse_line(&self, line: &str) -> Option<LogLine> {
+        self.parse_event(line).map(|event| event.line)
+    }
+
+    fn parse_body(&self, line: &str) -> Option<LogLine> {
         let logobj = self.parse_killed_line(line);
         if logobj.is_some() {
             return logobj;
@@ -105,12 +120,31 @@ impl LogLineParser {
             return Some(LogLine::LobbyDestroyed);
         }
 
-        if self.differing_lobby_rx.is_match(line) {
-            return Some(LogLine::LobbyCreated);
+        if let Some(ids) = self.differing_lobby_rx.captures(line) {
+            return Some(LogLine::MatchmakingAssigned(MatchmakingIds {
+                match_id: ids[1].parse().ok()?,
+                lobby_id: ids[2].parse().ok()?,
+            }));
         }
 
-        if self.map_loaded_rx.is_match(line) {
-            return Some(LogLine::MapLoaded);
+        if let Some(map) = self.map_loaded_rx.captures(line) {
+            return Some(LogLine::MapLoaded(map[1].to_string()));
+        }
+
+        if let Some(address) = line.strip_prefix("Connected to ") {
+            return address
+                .trim_end_matches('.')
+                .parse()
+                .ok()
+                .map(LogLine::Connected);
+        }
+
+        if line == "Disconnect by user."
+            || line == "Disconnected."
+            || line == "Disconnected from server."
+            || line.starts_with("Disconnect: ")
+        {
+            return Some(LogLine::Disconnected);
         }
 
         None
@@ -334,14 +368,26 @@ mod tests {
 
         let line = "Differing lobby received. Lobby: [A:1:3982432273:50775]/Match117694416/Lobby713780413559521 CurrentlyAssigned: [A:1:3982432273:50775]/Match117693976/Lobby713780413559521";
         let result = parser.parse_line(line).unwrap();
-        assert_eq!(result, LogLine::LobbyCreated);
+        assert_eq!(
+            result,
+            LogLine::MatchmakingAssigned(MatchmakingIds {
+                match_id: 117694416,
+                lobby_id: 713780413559521
+            })
+        );
 
         let line = concat!(
             "11/19/2026 - 18:00:00: Differing lobby received. ",
             "Lobby: [A:1:123:456]/Match2/Lobby3 CurrentlyAssigned: [I:0:0]/Match0/Lobby0 ",
             "ConnectedToMatchServer: 0 HasLobby: 1 AssignedMatchEnded: 0",
         );
-        assert_eq!(parser.parse_line(line), Some(LogLine::LobbyCreated));
+        assert_eq!(
+            parser.parse_line(line),
+            Some(LogLine::MatchmakingAssigned(MatchmakingIds {
+                match_id: 2,
+                lobby_id: 3
+            }))
+        );
     }
 
     #[test]
@@ -349,15 +395,36 @@ mod tests {
         let parser = LogLineParser::default();
         assert_eq!(
             parser.parse_line("Map: pl_badwater"),
-            Some(LogLine::MapLoaded)
+            Some(LogLine::MapLoaded("pl_badwater".into()))
         );
         assert_eq!(
             parser.parse_line("11/19/2026 - 18:00:00: Map: workshop/pl_example.ugc123"),
-            Some(LogLine::MapLoaded),
+            Some(LogLine::MapLoaded("workshop/pl_example.ugc123".into())),
         );
         assert_eq!(
             parser.parse_line("map     : pl_badwater at: 0 x, 0 y, 0 z"),
             None
+        );
+    }
+
+    #[test]
+    fn preserves_timestamps_and_distinguishes_connecting_from_connected() {
+        let parser = LogLineParser::default();
+        let event = parser
+            .parse_event("11/19/2026 - 18:00:00: Connected to 192.0.2.10:27015")
+            .unwrap();
+        assert_eq!(
+            event.line,
+            LogLine::Connected("192.0.2.10:27015".parse().unwrap())
+        );
+        assert_eq!(
+            TimeZone::system().to_datetime(event.at),
+            "2026-11-19T18:00:00".parse().unwrap()
+        );
+        assert_eq!(parser.parse_line("Connecting to 192.0.2.10:27015..."), None);
+        assert_eq!(
+            parser.parse_line("Disconnect: Client disconnect."),
+            Some(LogLine::Disconnected)
         );
     }
 }

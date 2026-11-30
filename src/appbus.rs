@@ -6,7 +6,7 @@ use crate::{
     },
     tf2::{
         lobby::{Lobby, shared_lobby::SharedLobby},
-        logfile::LogLine,
+        logfile::ConsoleEvent,
         rcon::G15DumpPlayerOutput,
         steamapi::SteamApiMsg,
     },
@@ -20,7 +20,7 @@ pub struct AppBus {
     pub profile_events: Bus<crate::models::player_profile::ProfileEvent>,
     pub profile_requests: std::collections::HashSet<SteamID>,
     pub ban_data: crate::ban_data::Control,
-    pub logfile_bus: Bus<LogLine>,
+    pub logfile_bus: Bus<ConsoleEvent>,
     pub rcon_bus: Bus<String>,
     pub g15_report_bus: Bus<G15DumpPlayerOutput>,
     pub steamapi_bus: Bus<SteamApiMsg>,
@@ -64,8 +64,8 @@ impl AppBus {
         }
     }
 
-    pub fn send_logline(&mut self, logline: LogLine) {
-        self.logfile_bus.broadcast(logline);
+    pub fn send_logline(&mut self, event: ConsoleEvent) {
+        self.logfile_bus.broadcast(event);
     }
 
     /// Send a RCON command to the TF2 RCON

@@ -1,6 +1,21 @@
 pub mod line_parser;
 pub mod logfile_watcher;
 
+use jiff::Timestamp;
+use std::net::SocketAddr;
+
+#[derive(Clone)]
+pub struct ConsoleEvent {
+    pub at: Timestamp,
+    pub line: LogLine,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct MatchmakingIds {
+    pub match_id: u64,
+    pub lobby_id: u64,
+}
+
 ///  This type covers the different types of log lines that can be parsed from the log file.
 /// It's unprocessed data mostly, so it's names instead of SteamIDs.
 #[derive(Debug, PartialEq, Clone)]
@@ -34,7 +49,13 @@ pub enum LogLine {
 
     LobbyDestroyed,
 
-    MapLoaded,
+    MatchmakingAssigned(MatchmakingIds),
+
+    MapLoaded(String),
+
+    Connected(SocketAddr),
+
+    Disconnected,
 
     Chat {
         name: String,

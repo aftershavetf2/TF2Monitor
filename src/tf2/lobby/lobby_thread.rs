@@ -1,5 +1,6 @@
 use super::LobbyKill;
 use super::chat_translation::ChatTranslation;
+use super::report::LobbyReport;
 use super::shared_lobby::SharedLobby;
 use super::{LobbyChat, Player, PlayerKill};
 use crate::config::LOBBY_LOOP_DELAY;
@@ -15,22 +16,24 @@ use crate::{
         player_profile::ProfileEvent,
         steamid::SteamID,
     },
-    tf2::logfile::LogLine,
+    tf2::logfile::{ConsoleEvent, LogLine, MatchmakingIds},
 };
 use bus::BusReader;
 use diesel::Connection;
 use jiff::{Timestamp, tz::TimeZone};
 use std::collections::{HashMap, HashSet};
 use std::{
-    sync::{Arc, Mutex},
-    thread::{self, sleep},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    thread,
 };
 
 /// The number of seconds a player can be in the recently_left_players collection
 const RECENTLY_LEFT_TIMEOUT_REMOVAL_SECONDS: i64 = 90;
 
 pub struct LobbyThread {
-    logfile_bus_rx: BusReader<LogLine>,
+    logfile_bus_rx: BusReader<ConsoleEvent>,
     steamapi_bus_rx: BusReader<SteamApiMsg>,
     tf2bd_bus_rx: BusReader<Tf2bdMsg>,
     g15_bus_rx: BusReader<G15DumpPlayerOutput>,
@@ -40,6 +43,11 @@ pub struct LobbyThread {
     db: DbPool,
     saved_server_names: HashMap<SteamID, String>,
     awaiting_map_after_lobby_reset: bool,
+    report: Option<LobbyReport>,
+    report_directory: PathBuf,
+    server: Option<SocketAddr>,
+    matchmaking: Option<MatchmakingIds>,
+    disconnected: bool,
 
     chat_translation: ChatTranslation,
     translation_options: Option<TranslationOptions>,
@@ -50,10 +58,11 @@ pub fn start(
     settings: &AppSettings,
     bus: &Arc<Mutex<AppBus>>,
     db: &DbPool,
+    stop: mpsc::Receiver<()>,
 ) -> thread::JoinHandle<()> {
     let mut lobby_thread = LobbyThread::new(settings, bus, db);
 
-    thread::spawn(move || lobby_thread.run())
+    thread::spawn(move || lobby_thread.run(stop))
 }
 
 impl LobbyThread {
@@ -76,13 +85,18 @@ impl LobbyThread {
             db: db.clone(),
             saved_server_names: HashMap::new(),
             awaiting_map_after_lobby_reset: false,
+            report: None,
+            report_directory: PathBuf::from("lobbies"),
+            server: None,
+            matchmaking: None,
+            disconnected: false,
 
             chat_translation: ChatTranslation::default(),
             translation_options: settings.chat_translation_options(),
         }
     }
 
-    pub fn run(&mut self) {
+    fn run(&mut self, stop: mpsc::Receiver<()>) {
         log::info!("Lobby background thread started");
 
         loop {
@@ -95,7 +109,14 @@ impl LobbyThread {
                 .update(&mut lobby, self.translation_options);
             self.shared_lobby.set(lobby);
 
-            sleep(LOBBY_LOOP_DELAY);
+            if !matches!(
+                stop.recv_timeout(LOBBY_LOOP_DELAY),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                self.process_bus();
+                self.finish_report(Timestamp::now(), "TF2Monitor exited");
+                break;
+            }
         }
     }
 
@@ -103,9 +124,9 @@ impl LobbyThread {
         self.process_app_events();
         self.purge_old_players();
         self.process_g15_bus();
-        self.process_logfile_bus();
         self.process_steamapi_bus();
         self.process_tf2bd_bus();
+        self.process_logfile_bus();
     }
 
     fn process_app_events(&mut self) {
@@ -164,6 +185,15 @@ impl LobbyThread {
         }
         lobby.players = players_to_keep;
         lobby.recently_left_players.append(&mut players_to_move);
+
+        if !self.disconnected && !self.awaiting_map_after_lobby_reset {
+            if self.report.is_none() && !lobby.players.is_empty() {
+                self.begin_report(&lobby, now, None);
+            }
+            if let Some(report) = &mut self.report {
+                report.observe_roster(&lobby.players, now);
+            }
+        }
 
         self.shared_lobby.set(lobby);
         self.saved_server_names
@@ -284,6 +314,9 @@ impl LobbyThread {
                 }
                 SteamApiMsg::Reputation(reputation) => {
                     let steamid = reputation.steamid;
+                    if let Some(report) = &mut self.report {
+                        report.record_reputation(&reputation);
+                    }
                     self.shared_lobby.update_player(steamid, |player| {
                         player.reputation = Some(reputation);
                     });
@@ -293,8 +326,11 @@ impl LobbyThread {
     }
 
     fn process_logfile_bus(&mut self) {
-        while let Ok(cmd) = self.logfile_bus_rx.try_recv() {
-            match cmd {
+        while let Ok(ConsoleEvent { at, line }) = self.logfile_bus_rx.try_recv() {
+            if let Some(report) = &mut self.report {
+                report.record_console(at, &line);
+            }
+            match line {
                 LogLine::Kill {
                     killer,
                     victim,
@@ -303,8 +339,22 @@ impl LobbyThread {
                 } => self.kill(killer, victim, weapon, crit),
                 LogLine::Suicide { name } => self.suicide(name),
                 LogLine::LobbyCreated => self.matchmaking_lobby_created(),
-                LogLine::LobbyDestroyed => self.awaiting_map_after_lobby_reset = false,
-                LogLine::MapLoaded => self.map_loaded(),
+                LogLine::MatchmakingAssigned(ids) => {
+                    self.matchmaking = Some(ids);
+                    self.matchmaking_lobby_created();
+                }
+                LogLine::LobbyDestroyed => {
+                    self.awaiting_map_after_lobby_reset = false;
+                    self.matchmaking = None;
+                }
+                LogLine::MapLoaded(map) => {
+                    self.finish_report(at, "Map changed");
+                    self.map_loaded();
+                    self.disconnected = false;
+                    self.begin_report(&self.shared_lobby.get(), at, Some(map));
+                }
+                LogLine::Connected(server) => self.connected_to_server(at, server),
+                LogLine::Disconnected => self.disconnected_from_server(at),
                 LogLine::Chat {
                     name,
                     message,
@@ -313,6 +363,70 @@ impl LobbyThread {
                 } => self.chat(name, message, dead, team),
             }
         }
+    }
+
+    fn begin_report(&mut self, lobby: &super::Lobby, at: Timestamp, map: Option<String>) {
+        let id = if lobby.session_id == 0 {
+            format!(
+                "{}:0",
+                at.display_with_offset(TimeZone::system().to_offset(at))
+            )
+        } else {
+            lobby.lobby_id.clone()
+        };
+        let mut report = LobbyReport::new(id, at);
+        report.map = map;
+        report.server = self.server;
+        report.matchmaking = self.matchmaking;
+        self.report = Some(report);
+    }
+
+    fn finish_report(&mut self, at: Timestamp, reason: &str) {
+        let Some(report) = self.report.take() else {
+            return;
+        };
+        let (markings, lists) = {
+            let bus = self.bus.lock().unwrap();
+            (Arc::clone(&bus.markings), bus.tf2bd_matches.clone())
+        };
+        match report.save(
+            &self.report_directory,
+            at,
+            reason,
+            &markings.snapshot(),
+            &lists.snapshot(),
+        ) {
+            Ok(Some(path)) => log::info!("Saved lobby report to {}", path.display()),
+            Ok(None) => {}
+            Err(error) => log::error!("Could not save lobby report: {error}"),
+        }
+    }
+
+    fn connected_to_server(&mut self, at: Timestamp, server: SocketAddr) {
+        if self.server.is_some_and(|previous| previous != server) {
+            self.finish_report(at, "Server changed");
+            if !self.awaiting_map_after_lobby_reset {
+                self.matchmaking = None;
+            }
+            self.matchmaking_lobby_created();
+        } else if self.disconnected {
+            self.new_lobby();
+        }
+        self.server = Some(server);
+        self.disconnected = false;
+        if !self.awaiting_map_after_lobby_reset
+            && let Some(report) = &mut self.report
+        {
+            report.server = Some(server);
+        }
+    }
+
+    fn disconnected_from_server(&mut self, at: Timestamp) {
+        self.finish_report(at, "Disconnected");
+        self.server = None;
+        self.matchmaking = None;
+        self.disconnected = true;
+        self.awaiting_map_after_lobby_reset = false;
     }
 
     fn matchmaking_lobby_created(&mut self) {
@@ -521,6 +635,157 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saves_complete_reports_on_map_change_disconnect_and_shutdown() {
+        use crate::{
+            ban_data::models::ExportBan,
+            models::player_profile::test_app,
+            reputation::{Reputation, SourceBan},
+            tf2::{lobby::Team, logfile::line_parser::LogLineParser},
+        };
+        use std::fs;
+
+        let app = test_app();
+        let mut worker = LobbyThread::new(&app.app_settings, &app.bus, &app.db);
+        let directory = std::env::temp_dir().join(format!(
+            "tf2monitor-lobby-report-{}-{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        worker.report_directory.clone_from(&directory);
+        let parser = LogLineParser::default();
+        let at = Timestamp::now();
+        let send = |worker: &mut LobbyThread, line: &str| {
+            let mut event = parser.parse_event(line).unwrap();
+            if matches!(event.line, LogLine::MapLoaded(_)) {
+                event.at = at;
+            }
+            app.bus.lock().unwrap().send_logline(event);
+            worker.process_logfile_bus();
+        };
+        let alice = G15PlayerData {
+            steamid: SteamID::parse_steamid3("[U:1:10]").unwrap(),
+            name: "Alice".into(),
+            team: Some(Team::Blue),
+            ..Default::default()
+        };
+        let bob = G15PlayerData {
+            steamid: SteamID::parse_steamid3("[U:1:11]").unwrap(),
+            name: "Bob".into(),
+            team: Some(Team::Red),
+            ..Default::default()
+        };
+        let roster = |worker: &mut LobbyThread, players| {
+            worker.process_g15_dump(G15DumpPlayerOutput {
+                generation: app.shared_lobby.g15_generation(),
+                players,
+            });
+        };
+
+        send(&mut worker, "Connected to 192.0.2.10:27015");
+        send(
+            &mut worker,
+            concat!(
+                "Differing lobby received. Lobby: [A:1:123:456]/Match2/Lobby3 ",
+                "CurrentlyAssigned: [I:0:0]/Match0/Lobby0"
+            ),
+        );
+        send(&mut worker, "Map: workshop/pl_example.ugc123");
+        roster(&mut worker, vec![alice.clone(), bob.clone()]);
+        send(&mut worker, "Alice killed Bob with rocketlauncher. (crit)");
+        roster(&mut worker, vec![alice.clone()]);
+        app.bus
+            .lock()
+            .unwrap()
+            .steamapi_bus
+            .broadcast(SteamApiMsg::Reputation(Reputation {
+                steamid: bob.steamid,
+                source_bans: vec![SourceBan {
+                    source: "Example Community".into(),
+                    record: ExportBan {
+                        steam_id: bob.steamid.to_u64().to_string(),
+                        player_name: None,
+                        reason: Some("Example reason".into()),
+                        created_date: Some("2025-03-01".into()),
+                        expires_at: None,
+                        admin_name: None,
+                        removed_at: None,
+                        remove_type: None,
+                        unban_reason: None,
+                    },
+                }],
+                complete: false,
+            }));
+        worker.process_steamapi_bus();
+        send(&mut worker, "(TEAM) Unknown player :  Hello");
+        send(&mut worker, "Map: workshop/pl_example.ugc123");
+        roster(&mut worker, vec![alice.clone()]);
+        app.bus
+            .lock()
+            .unwrap()
+            .steamapi_bus
+            .broadcast(SteamApiMsg::Reputation(Reputation {
+                steamid: alice.steamid,
+                source_bans: Vec::new(),
+                complete: true,
+            }));
+        worker.process_steamapi_bus();
+        send(&mut worker, "Alice suicided.");
+        send(&mut worker, "Disconnect: Client disconnect.");
+        send(&mut worker, "Map: cp_process_final");
+        roster(&mut worker, vec![alice]);
+        app.bus
+            .lock()
+            .unwrap()
+            .send_logline(parser.parse_event("Alice :  Last line").unwrap());
+        let (stop, stop_rx) = mpsc::channel();
+        stop.send(()).unwrap();
+        worker.run(stop_rx);
+
+        let mut paths: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        assert_eq!(paths.len(), 3);
+        let reports: Vec<_> = paths
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect();
+        let report = &reports[2];
+        assert!(
+            paths[2]
+                .to_string_lossy()
+                .ends_with(" workshop_pl_example.ugc123.txt")
+        );
+        assert!(
+            paths[1]
+                .to_string_lossy()
+                .ends_with(" workshop_pl_example.ugc123 (2).txt")
+        );
+        assert!(report.contains("Server: 192.0.2.10:27015"));
+        assert!(report.contains("Valve lobby ID: 3\nValve match ID: 2"));
+        assert!(report.contains("(Map changed)"));
+        assert!(report.contains(&bob.steamid.steam_history_url()));
+        assert!(report.contains("SourceBans (partial coverage):\n    Example Community: Example reason [Active; 2025-03-01]"));
+        assert_eq!(report.matches("SourceBans").count(), 1);
+        assert!(!report.contains("TF2BD"));
+        assert!(report.contains("KILL  Alice > Bob with rocketlauncher (crit)"));
+        assert!(report.contains("LEAVE Bob"));
+        assert!(report.contains("CHAT [Team] Unknown player: Hello"));
+        assert!(report.contains(
+            "    1      0  Alice\n\nRED\nKills Deaths  Player\n    0      1  Bob (left)"
+        ));
+        assert!(reports[1].contains("(Disconnected)"));
+        assert!(!reports[1].contains("SourceBans"));
+        assert!(!reports[1].contains("TF2BD"));
+        assert!(reports[1].contains("    0      1  Alice"));
+        assert!(reports[0].contains("(TF2Monitor exited)"));
+        assert!(reports[0].contains("CHAT Alice: Last line"));
+        assert!(!reports[0].contains("Server: "));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn lobby_log_signals_reset_scores_on_a_new_match_and_same_map_reload() {
         use crate::{models::player_profile::test_app, tf2::logfile::line_parser::LogLineParser};
 
@@ -556,7 +821,7 @@ mod tests {
             app.bus
                 .lock()
                 .unwrap()
-                .send_logline(parser.parse_line(line).unwrap());
+                .send_logline(parser.parse_event(line).unwrap());
         }
         worker.process_logfile_bus();
 
@@ -579,7 +844,7 @@ mod tests {
         app.bus
             .lock()
             .unwrap()
-            .send_logline(parser.parse_line("Map: pl_badwater").unwrap());
+            .send_logline(parser.parse_event("Map: pl_badwater").unwrap());
         worker.process_logfile_bus();
         let lobby = worker.shared_lobby.get();
         assert_eq!(lobby.session_id, initial_session + 2);
