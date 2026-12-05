@@ -5392,7 +5392,7 @@ dependencies = [
 
 [[package]]
 name = "tf2monitor"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "anyhow",
  "bus",
