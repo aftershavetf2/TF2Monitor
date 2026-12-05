@@ -1,4 +1,5 @@
 //! Painted keycaps share their menu row's click target.
+use super::theme;
 use eframe::egui::{self, Color32, Rect, Stroke, StrokeKind};
 
 pub fn command_label() -> &'static str {
@@ -18,10 +19,10 @@ pub fn width(ui: &egui::Ui, keys: &[&str]) -> f32 {
 
 fn galley(ui: &egui::Ui, text: &str) -> std::sync::Arc<egui::Galley> {
     ui.painter()
-        .layout_no_wrap(text.into(), super::theme::shortcut_font(), Color32::BLACK)
+        .layout_no_wrap(text.into(), theme::shortcut_font(), theme::KEYCAP_TEXT)
 }
 
-pub fn paint(ui: &egui::Ui, rect: Rect, keys: &[&str]) {
+pub fn paint(ui: &egui::Ui, rect: Rect, keys: &[&str], separator_color: Color32) {
     let mut x = rect.right() - width(ui, keys);
     for (index, key) in keys.iter().enumerate() {
         if index > 0 {
@@ -29,8 +30,8 @@ pub fn paint(ui: &egui::Ui, rect: Rect, keys: &[&str]) {
                 egui::pos2(x + 7.5, rect.center().y),
                 egui::Align2::CENTER_CENTER,
                 "+",
-                super::theme::shortcut_font(),
-                Color32::WHITE,
+                theme::shortcut_font(),
+                separator_color,
             );
             x += 15.0;
         }
@@ -39,17 +40,17 @@ pub fn paint(ui: &egui::Ui, rect: Rect, keys: &[&str]) {
             egui::pos2(x, rect.center().y - 10.0),
             egui::vec2((text.size().x + 12.0).max(20.0), 20.0),
         );
-        ui.painter().rect_filled(base, 3.0, Color32::from_gray(166));
+        ui.painter().rect_filled(base, 3.0, theme::KEYCAP_BASE);
         let face = Rect::from_min_max(base.min, base.max - egui::vec2(0.0, 2.0));
         ui.painter().rect(
             face,
             3.0,
-            Color32::from_gray(244),
-            Stroke::new(1.0_f32, Color32::WHITE),
+            theme::KEYCAP_FACE,
+            Stroke::new(1.0, theme::KEYCAP_BORDER),
             StrokeKind::Inside,
         );
         ui.painter()
-            .galley(face.center() - text.size() / 2.0, text, Color32::BLACK);
+            .galley(face.center() - text.size() / 2.0, text, theme::KEYCAP_TEXT);
         x = base.right();
     }
 }

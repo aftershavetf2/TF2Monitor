@@ -62,7 +62,17 @@ fn row(ui: &mut Ui, label: &str, indicator: Option<Indicator>, keys: &[&str]) ->
         text,
         color,
     );
-    super::shortcut::paint(ui, rect.shrink2(egui::vec2(10.0, 0.0)), keys);
+    let separator_color = if response.hovered() || response.is_pointer_button_down_on() {
+        color
+    } else {
+        theme::SHORTCUT_SEPARATOR
+    };
+    super::shortcut::paint(
+        ui,
+        rect.shrink2(egui::vec2(10.0, 0.0)),
+        keys,
+        separator_color,
+    );
     response.widget_info(|| match indicator {
         Some(Indicator::Checkbox { checked, .. }) => {
             egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), checked, label)
