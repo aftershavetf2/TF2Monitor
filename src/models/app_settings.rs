@@ -27,8 +27,6 @@ pub const DEFAULT_LOG_FILENAME: &str =
 pub const DEFAULT_LOG_FILENAME: &str =
     "~/.local/share/Steam/steamapps/common/Team Fortress 2/tf/console.log";
 
-pub const DEFAULT_LAUNCH_OPTIONS: &str = "-usercon +developer 1 +contimes 0 +ip 0.0.0.0 +net_start +sv_rcon_whitelist_address 127.0.0.1 +rcon_password rconpwd +hostport 40434 +con_timestamp 1 -condebug -conclearlog -g15";
-
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TranslationMode {
@@ -66,10 +64,6 @@ pub struct AppSettings {
     pub rcon_password: String,
     pub rcon_ip: String,
     pub rcon_port: u16,
-
-    /// TF2 launch options
-    #[serde(default)]
-    pub launch_options: String,
 
     // View settings
     #[serde(default = "get_true")]
@@ -130,8 +124,6 @@ impl Default for AppSettings {
             rcon_password: "rconpwd".to_string(),
             rcon_ip: "127.0.0.1".to_string(),
             rcon_port: 40434,
-
-            launch_options: DEFAULT_LAUNCH_OPTIONS.to_string(),
 
             show_friendship_indicators: true,
             show_crits: true,
@@ -328,15 +320,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_exe_filename_is_ignored_and_removed_on_save_without_changing_settings() {
-        let mut settings = AppSettings::default();
-        settings.rcon_port = 12345;
-        settings.steam_api_key = "test-key".into();
-        settings.launch_options = "custom launch options".into();
+    fn legacy_tf2_launch_settings_are_removed_on_save_without_changing_other_settings() {
+        let settings = AppSettings {
+            rcon_ip: "127.0.0.2".into(),
+            rcon_port: 12345,
+            rcon_password: "test-password".into(),
+            steam_api_key: "test-key".into(),
+            ..AppSettings::default()
+        };
         let expected = serde_json::to_value(&settings).unwrap();
         assert!(expected.get("exe_filename").is_none());
+        assert!(expected.get("launch_options").is_none());
         let mut legacy = expected.clone();
         legacy["exe_filename"] = serde_json::json!("C:\\Old Steam Folder\\tf_win64.exe");
+        legacy["launch_options"] = serde_json::json!("custom launch options");
         let loaded: AppSettings =
             serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
         let saved = serde_json::to_value(&loaded).unwrap();

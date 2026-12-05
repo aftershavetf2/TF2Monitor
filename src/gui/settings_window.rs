@@ -1,9 +1,5 @@
 use super::theme;
-use crate::models::{
-    AppWin, TempSettings,
-    app_settings::{DEFAULT_LAUNCH_OPTIONS, DEFAULT_LOG_FILENAME},
-    steamid::SteamID,
-};
+use crate::models::{AppWin, TempSettings, app_settings::DEFAULT_LOG_FILENAME, steamid::SteamID};
 use eframe::egui::{self, TextEdit, Ui};
 
 pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
@@ -12,17 +8,18 @@ pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
     }
 
     let settings = &app_win.app_settings;
-    let rcon_password_missing = settings.rcon_password.trim().is_empty();
     let temp = app_win.temp_settings.get_or_insert_with(|| TempSettings {
         self_steamid64: settings.self_steamid64.to_u64().to_string(),
         steam_api_key: settings.steam_api_key.clone(),
         log_filename: settings.log_filename.clone(),
-        launch_options: settings.launch_options.clone(),
+        rcon_ip: settings.rcon_ip.clone(),
+        rcon_port: settings.rcon_port.to_string(),
+        rcon_password: settings.rcon_password.clone(),
     });
 
     let mut window_open = true;
     let mut cancel = false;
-    let mut save_steamid = None;
+    let mut validated_settings = None;
     theme::window(ctx, "Settings")
         .open(&mut window_open)
         .default_width(500.0)
@@ -31,11 +28,9 @@ pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
             let spacing = ui.spacing().item_spacing.y;
             let footer_height = ui.spacing().interact_size.y + 2.0 * spacing;
             let form_height = (ui.available_height() - footer_height).max(0.0);
-            let steamid = theme::vertical_scroll_area_with_gutter(ui)
+            let validated = theme::vertical_scroll_area_with_gutter(ui)
                 .max_height(form_height)
-                .show(ui, |ui| {
-                    show_settings_content(ui, temp, rcon_password_missing)
-                })
+                .show(ui, |ui| show_settings_content(ui, temp))
                 .inner;
 
             ui.add_space(spacing);
@@ -44,20 +39,20 @@ pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
                 |_| {},
                 |ui| {
                     if ui
-                        .add_enabled(steamid.is_some(), egui::Button::new("Save"))
+                        .add_enabled(validated.is_some(), egui::Button::new("Save"))
                         .clicked()
                     {
-                        save_steamid = steamid;
+                        validated_settings = validated;
                     }
                     cancel = ui.add(theme::secondary_button("Cancel")).clicked();
                 },
             );
         });
 
-    if let Some(steamid) = save_steamid
+    if let Some((steamid, rcon_port)) = validated_settings
         && let Some(temp) = app_win.temp_settings.take()
     {
-        save_settings(app_win, temp, steamid);
+        save_settings(app_win, temp, steamid, rcon_port);
         app_win.settings_window_open = false;
     } else if cancel || !window_open {
         app_win.settings_window_open = false;
@@ -65,11 +60,7 @@ pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
     }
 }
 
-fn show_settings_content(
-    ui: &mut Ui,
-    temp: &mut TempSettings,
-    rcon_password_missing: bool,
-) -> Option<SteamID> {
+fn show_settings_content(ui: &mut Ui, temp: &mut TempSettings) -> Option<(SteamID, u16)> {
     theme::section_heading(ui, "Steam");
     ui.label("Your Steam ID").on_hover_text(
         "Use the Steam account you play TF2 with. This identifies you on the scoreboard.",
@@ -96,29 +87,53 @@ fn show_settings_content(
 
     ui.add_space(ui.spacing().item_spacing.y);
     theme::section_heading(ui, "Team Fortress 2");
-    if rcon_password_missing {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            "RCON password is missing. Set rcon_password in settings.json, then restart TF2Monitor.",
-        );
-    }
-
     field_label_with_default(ui, "Log File", &mut temp.log_filename, DEFAULT_LOG_FILENAME);
     ui.add(TextEdit::singleline(&mut temp.log_filename).desired_width(f32::INFINITY));
 
-    field_label_with_default(
-        ui,
-        "Launch Options",
-        &mut temp.launch_options,
-        DEFAULT_LAUNCH_OPTIONS,
-    );
-    ui.add(
-        TextEdit::multiline(&mut temp.launch_options)
-            .desired_width(f32::INFINITY)
-            .desired_rows(3),
-    );
+    ui.add_space(ui.spacing().item_spacing.y);
+    steamid.zip(show_rcon_fields(ui, temp))
+}
 
-    steamid
+fn show_rcon_fields(ui: &mut Ui, temp: &mut TempSettings) -> Option<u16> {
+    theme::section_heading(ui, "RCON");
+    ui.label("RCON IP Address")
+        .on_hover_text("Use 127.0.0.1 when TF2 runs on this computer.");
+    ui.add(TextEdit::singleline(&mut temp.rcon_ip).desired_width(f32::INFINITY));
+    let address_missing = temp.rcon_ip.trim().is_empty();
+    if address_missing {
+        ui.colored_label(ui.visuals().error_fg_color, "Enter the RCON address.");
+    }
+
+    ui.label("RCON Port")
+        .on_hover_text("Match the hostport value in TF2's launch options.");
+    ui.add(TextEdit::singleline(&mut temp.rcon_port).desired_width(f32::INFINITY));
+    let port = temp
+        .rcon_port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port > 0);
+    if port.is_none() {
+        ui.colored_label(ui.visuals().error_fg_color, "Enter a port from 1 to 65535.");
+    }
+
+    ui.label("RCON Password")
+        .on_hover_text("Match the rcon_password value in TF2's launch options.");
+    ui.add(
+        TextEdit::singleline(&mut temp.rcon_password)
+            .password(true)
+            .desired_width(f32::INFINITY),
+    );
+    let password_missing = temp.rcon_password.trim().is_empty();
+    if password_missing {
+        ui.colored_label(ui.visuals().error_fg_color, "Enter the RCON password.");
+    }
+    ui.weak("Restart TF2Monitor to apply RCON changes.");
+
+    if address_missing || password_missing {
+        return None;
+    }
+    port
 }
 
 fn field_label_with_default(ui: &mut Ui, label: &str, value: &mut String, default: &str) {
@@ -141,11 +156,13 @@ fn parse_steam_id(input: &str) -> Option<SteamID> {
     SteamID::parse_steamid64(input).or_else(|| SteamID::parse_steamid3(input))
 }
 
-fn save_settings(app_win: &mut AppWin, temp: TempSettings, steamid: SteamID) {
+fn save_settings(app_win: &mut AppWin, temp: TempSettings, steamid: SteamID, rcon_port: u16) {
     app_win.app_settings.self_steamid64 = steamid;
     app_win.app_settings.steam_api_key = temp.steam_api_key;
     app_win.app_settings.log_filename = temp.log_filename;
-    app_win.app_settings.launch_options = temp.launch_options;
+    app_win.app_settings.rcon_ip = temp.rcon_ip.trim().to_owned();
+    app_win.app_settings.rcon_port = rcon_port;
+    app_win.app_settings.rcon_password = temp.rcon_password;
     app_win.self_steamid = steamid;
     app_win.updated_settings();
 }
