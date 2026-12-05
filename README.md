@@ -51,7 +51,7 @@ After that you go to the folder where this `README.md` file is located with a co
 Add these launch options to TF2:
 
 ```
--usercon +developer 1 +contimes 0 +ip 0.0.0.0 +sv_rcon_whitelist_address 127.0.0.1 +rcon_password rconpwd +hostport 40434 +net_start s+con_timestamp 1 -condebug -conclearlog -g15 
+-usercon +developer 1 +contimes 0 +net_start +ip 0.0.0.0 +sv_rcon_whitelist_address 127.0.0.1 +rcon_password rconpwd +hostport 40434 +con_timestamp 1 -condebug -conclearlog -g15 
 ```
 
 ## Common Problems
