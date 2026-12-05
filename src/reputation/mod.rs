@@ -26,11 +26,9 @@ pub struct Reputation {
     pub complete: bool,
 }
 
-const SOURCEBAN_WARNING_KEYWORDS: &[&str] = &[
+const SOURCEBAN_CHEATING_KEYWORDS: &[&str] = &[
     "smac",
     "aimbot",
-    "exploit",
-    "crash",
     "cheat",
     "hack",
     "wallhack",
@@ -38,7 +36,22 @@ const SOURCEBAN_WARNING_KEYWORDS: &[&str] = &[
     "triggerbot",
 ];
 
+fn contains_cheating_keyword(lower_reason: &str) -> bool {
+    SOURCEBAN_CHEATING_KEYWORDS
+        .iter()
+        .any(|keyword| lower_reason.contains(keyword))
+}
+
 impl Reputation {
+    pub fn has_cheating_ban(&self) -> bool {
+        self.source_bans.iter().any(|ban| {
+            ban.record
+                .reason
+                .as_deref()
+                .is_some_and(|reason| contains_cheating_keyword(&reason.to_ascii_lowercase()))
+        })
+    }
+
     pub fn has_warning_ban(&self) -> bool {
         self.first_warning_ban().is_some()
     }
@@ -48,9 +61,7 @@ impl Reputation {
         self.source_bans.iter().find_map(|ban| {
             let reason = ban.record.reason.as_deref()?;
             let lower_reason = reason.to_ascii_lowercase();
-            SOURCEBAN_WARNING_KEYWORDS
-                .iter()
-                .any(|keyword| lower_reason.contains(keyword))
+            (contains_cheating_keyword(&lower_reason) || lower_reason.contains("crash"))
                 .then_some((reason, ban.source.as_str()))
         })
     }
@@ -168,15 +179,27 @@ mod tests {
         for reason in [
             "SMAC 0.8 detection",
             "Suspected AiMbOt",
-            "Map EXPLOITing",
-            "Server CrAsH attempt",
+            "Cheating",
+            "Hacking",
+            "Wallhack",
+            "Speedhack",
+            "Triggerbot",
         ] {
             reputation.source_bans[1].record.reason = Some(reason.into());
             assert_eq!(reputation.first_warning_ban(), Some((reason, "Example")));
+            assert!(reputation.has_cheating_ban());
         }
-        for reason in [None, Some(""), Some("Spam")] {
+        let crash_reason = "Server CrAsH attempt";
+        reputation.source_bans[1].record.reason = Some(crash_reason.into());
+        assert_eq!(
+            reputation.first_warning_ban(),
+            Some((crash_reason, "Example"))
+        );
+        assert!(!reputation.has_cheating_ban());
+        for reason in [None, Some(""), Some("Spam"), Some("Map EXPLOITing")] {
             reputation.source_bans[1].record.reason = reason.map(str::to_owned);
             assert!(!reputation.has_warning_ban());
+            assert!(!reputation.has_cheating_ban());
         }
     }
 

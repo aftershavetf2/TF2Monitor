@@ -18,7 +18,7 @@ pub struct G15PlayerData {
     pub id: i64,
     pub name: String,
     pub ping_ms: i64,
-    pub alive: bool,
+    pub alive: Option<bool>,
     pub team: Option<Team>,
     pub health: Option<u32>,
 }

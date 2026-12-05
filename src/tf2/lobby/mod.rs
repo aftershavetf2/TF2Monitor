@@ -94,7 +94,7 @@ pub struct Player {
     pub steamid: SteamID,
     pub name: String,
     pub team: Team,
-    pub alive: bool,
+    pub alive: Option<bool>,
     pub ping_ms: i64,
     pub health: Option<u32>,
     pub kills: u32,

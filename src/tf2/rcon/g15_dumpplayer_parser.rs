@@ -72,7 +72,7 @@ impl G15DumpPlayerParser {
                 id: player.user_id.unwrap_or(0) as i64,
                 name: player.name.clone().unwrap(),
                 ping_ms: player.ping_ms.unwrap_or(0) as i64,
-                alive: player.alive.unwrap_or(false),
+                alive: player.alive,
                 team: match player.team {
                     Some(2) => Some(Team::Red),
                     Some(3) => Some(Team::Blue),
@@ -114,7 +114,7 @@ impl G15DumpPlayerParser {
                         "m_szName" => entry.name = Some(value_str.to_string()),
                         "m_bConnected" => entry.connected = Some(value_str == "true"),
                         "m_bValid" => entry.valid = Some(value_str == "true"),
-                        "m_bAlive" => entry.alive = Some(value_str == "true"),
+                        "m_bAlive" => entry.alive = value_str.parse().ok(),
                         "m_iHealth" => entry.health = value_str.parse().ok(),
                         "m_iPing" => entry.ping_ms = value_str.parse().ok(),
                         "m_iDeaths" => entry.deaths = value_str.parse().ok(),
@@ -180,6 +180,26 @@ struct DumpData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_alive_status_without_treating_missing_values_as_dead() {
+        let mut parser = G15DumpPlayerParser::new();
+        let player = "(playerresource)\n\
+                      m_szName[1] string (Player)\n\
+                      m_bConnected[1] bool (true)\n\
+                      m_bValid[1] bool (true)\n\
+                      m_iAccountID[1] integer (1)\n";
+
+        for (field, expected) in [
+            ("m_bAlive[1] bool (false)", Some(false)),
+            ("m_bAlive[1] bool (true)", Some(true)),
+            ("", None),
+            ("m_bAlive[1] bool (invalid)", None),
+        ] {
+            let result = parser.parse(&format!("{player}{field}"));
+            assert_eq!(result.players[0].alive, expected);
+        }
+    }
 
     #[test]
     fn remembers_missing_players_only_within_the_same_generation() {

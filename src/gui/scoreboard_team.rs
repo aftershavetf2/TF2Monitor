@@ -225,7 +225,7 @@ fn show_player_row(
 
     if app_win.app_settings.show_health {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if player.alive
+            if player.alive == Some(true)
                 && let Some(health) = player.health
             {
                 ui.label(format!("{}", health))
@@ -423,6 +423,10 @@ fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player, max_width
                 let column_right = ui.cursor().left() + max_width;
                 show_player_avatar(app_win, ui, player);
 
+                if player.alive == Some(false) {
+                    ui.colored_label(Color32::WHITE, "☠").on_hover_text("Dead");
+                }
+
                 let name_width = (column_right - ui.cursor().left()).max(1.0);
                 let label = wrapped_player_name(ui, player, name_width);
                 let response = ui
@@ -463,7 +467,7 @@ fn player_name_color(player: &Player) -> Color32 {
     match player.team {
         Team::Blue => TEAM_BLU_COLOR,
         Team::Red => TEAM_RED_COLOR,
-        _ if player.alive => Color32::WHITE,
+        _ if player.alive == Some(true) => Color32::WHITE,
         _ => super::theme::muted_text(),
     }
 }
@@ -546,6 +550,7 @@ mod tests {
                             if frame == 3 {
                                 assert_centered_headings(&output);
                                 assert_full_width_stripes(&output, &bounds, ctx.pixels_per_point());
+                                assert_death_indicators(&output, count.min(1) * 2);
                                 if count > 0 && width == 1000.0 {
                                     assert_player_names_wrap_when_needed(&output);
                                 }
@@ -580,6 +585,11 @@ mod tests {
                 },
                 steamid: SteamID::from_u64(index + 1),
                 team: Team::Blue,
+                alive: match index {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                },
                 account_age: match index % 4 {
                     0 => crate::tf2::lobby::AccountAge::Unknown,
                     1 => crate::tf2::lobby::AccountAge::Private,
@@ -734,6 +744,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_death_indicators(output: &egui::FullOutput, expected_count: usize) {
+        let mut skulls = 0;
+        for shape in &output.shapes {
+            let egui::Shape::Text(skull) = &shape.shape else {
+                continue;
+            };
+            if skull.galley.text() != "☠" {
+                continue;
+            }
+
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(name)
+                    if name.galley.text() == LONG_PLAYER_NAME
+                        && skull.pos.x + skull.galley.size().x <= name.pos.x
+                        && name.pos.x - skull.pos.x <= skull.galley.size().x + COLUMN_SPACING + 1.0)
+            }));
+            skulls += 1;
+        }
+        assert_eq!(skulls, expected_count);
     }
 
     fn assert_player_names_wrap_when_needed(output: &egui::FullOutput) {

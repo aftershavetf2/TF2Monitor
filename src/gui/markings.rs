@@ -85,14 +85,15 @@ pub(super) fn add_sourceban_badge(ui: &mut Ui, player: &Player) {
     if let Some(reputation) = &player.reputation
         && !reputation.source_bans.is_empty()
     {
-        let warning = reputation.has_warning_ban();
-        let response = if warning {
+        let cheating = reputation.has_cheating_ban();
+        let crash_warning = !cheating && reputation.has_warning_ban();
+        let response = if crash_warning {
             add_sourceban_warning(ui)
         } else {
             let (foreground, background) = SOURCEBAN_BADGE_COLORS;
             colored_box(
                 ui,
-                "SB",
+                if cheating { "SB Cheat" } else { "SB" },
                 foreground,
                 background,
                 FontId::proportional(BADGE_FONT_SIZE),
@@ -100,7 +101,10 @@ pub(super) fn add_sourceban_badge(ui: &mut Ui, player: &Player) {
         };
         response.on_hover_ui(|ui| {
             ui.label("SourceBans");
-            if warning {
+            if cheating {
+                ui.label("Cheating keyword found in ban history.");
+                ui.add_space(4.0);
+            } else if crash_warning {
                 ui.label("Warning keyword found in ban history.");
                 ui.add_space(4.0);
             }

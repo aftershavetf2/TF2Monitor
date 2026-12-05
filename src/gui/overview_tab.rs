@@ -836,14 +836,14 @@ mod tests {
                     .collect();
                 let badges: Vec<_> = texts
                     .iter()
-                    .filter(|t| ["VAC", "GB", "SB"].contains(&t.galley.text()))
+                    .filter(|t| ["VAC", "GB", "SB", "SB Cheat"].contains(&t.galley.text()))
                     .collect();
                 assert_eq!(
                     badges.iter().map(|t| t.galley.text()).collect::<Vec<_>>(),
                     [
                         (flags & 1 != 0, "VAC"),
                         (flags & 2 != 0, "GB"),
-                        (flags & 4 != 0, "SB")
+                        (flags & 4 != 0, if warning { "SB Cheat" } else { "SB" })
                     ]
                     .into_iter()
                     .filter_map(|(show, label)| show.then_some(label))
@@ -912,7 +912,7 @@ mod tests {
                 .skip(1)
                 .map(|t| t.galley.text())
                 .collect::<Vec<_>>(),
-            ["VAC", "GB", "★", "C", "B", "S", "T", "E", "SB"]
+            ["VAC", "GB", "★", "C", "B", "S", "T", "E", "SB Cheat"]
         );
         assert!(texts[0].galley.size().x >= 80.0);
         for pair in texts.windows(2) {
