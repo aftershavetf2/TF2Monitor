@@ -149,7 +149,7 @@ pub(crate) fn install(ctx: &egui::Context) {
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.extreme_bg_color = Color32::from_gray(26);
     visuals.faint_bg_color = Color32::from_gray(40);
-    visuals.code_bg_color = CONTROL;
+    visuals.code.bg_color = CONTROL;
     visuals.text_edit_bg_color = Some(Color32::from_gray(24));
     visuals.override_text_color = None;
     visuals.weak_text_color = Some(MUTED_TEXT);

@@ -156,8 +156,8 @@ fn show_scoreboard_header(
             header_label(ui, &mut headings, "Health").on_hover_text("Current health");
         });
     }
-    // Keep weapons and reputation within this team's remaining space.
-    let remaining_width = team_right - ui.cursor().left();
+    // Measure from inside the final cell so its left margin does not inflate the width.
+    let remaining_width = team_right - ui.available_rect_before_wrap().left();
     let info_width = remaining_width.max(0.0);
     // Grid advances by the measured column widths from the previous pass.
     // Add back the Player width to budget for it without squeezing the Info column.
@@ -170,7 +170,7 @@ fn show_scoreboard_header(
     });
 
     end_padded_row(ui, header_background, header_top, 0, outer_bounds, false);
-    let header_center_y = (header_top + ui.cursor().top() - ui.spacing().item_spacing.y) / 2.0;
+    let header_center_y = (header_top + ui.cursor().top()) / 2.0;
     for heading in headings {
         ui.painter().set(
             heading.shape,
@@ -378,10 +378,9 @@ fn end_padded_row(
     is_self: bool,
 ) {
     ui.end_row();
-    let half_spacing = ui.spacing().item_spacing.y / 2.0;
     let rect = egui::Rect::from_min_max(
-        egui::pos2(outer.left(), top - half_spacing),
-        egui::pos2(outer.right(), ui.cursor().top() - half_spacing),
+        egui::pos2(outer.left(), top),
+        egui::pos2(outer.right(), ui.cursor().top()),
     );
     let color = if is_self {
         super::theme::TABLE_ROW_SELF
