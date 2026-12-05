@@ -21,6 +21,7 @@ pub mod player_tooltip;
 pub mod playtime;
 pub mod recently_left;
 pub mod scoreboard;
+mod scoreboard_health_badge;
 pub mod scoreboard_team;
 pub mod settings_window;
 pub mod shortcut;

@@ -2,14 +2,18 @@ use super::{
     account_age::add_account_age,
     colors::{TEAM_BLU_COLOR, TEAM_RED_COLOR},
     markings::add_reputation,
-    player_class_symbol::add_player_class_symbol,
+    player_class_symbol::{add_player_class_symbol, inferred_class},
     player_tooltip::add_player_tooltip,
     playtime::add_playtime,
+    scoreboard_health_badge::{self, HealthBadge},
     ui_utils::show_empty_value,
 };
 use crate::{
     models::{AppWin, app_settings::AppSettings, steamid::SteamID},
-    tf2::lobby::{Player, Team},
+    tf2::{
+        lobby::{Player, Team},
+        weapon_classes::PlayerClass,
+    },
 };
 use eframe::egui::{
     self, Align, Color32, CursorIcon, Grid, Layout, Sense, TextFormat, Ui, text::LayoutJob,
@@ -200,8 +204,15 @@ fn show_player_row(
 ) {
     let row_top = ui.cursor().top();
     let background = ui.painter().add(egui::Shape::Noop);
-    add_team_symbol(app_win, ui, app_win.self_steamid, player);
-    add_player_name(app_win, ui, player, column_widths.player);
+    let class = inferred_class(player);
+    add_team_symbol(app_win, ui, app_win.self_steamid, player, class);
+    add_player_name(
+        app_win,
+        ui,
+        player,
+        column_widths.player,
+        HealthBadge::for_player(player, class),
+    );
 
     show_kills(ui, player, app_win.app_settings.show_crits);
     show_deaths(ui, player, app_win.app_settings.show_crits);
@@ -401,7 +412,13 @@ fn wrapped_cell(ui: &mut Ui, width: f32, contents: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player, max_width: f32) {
+fn add_player_name(
+    app_win: &mut AppWin,
+    ui: &mut Ui,
+    player: &Player,
+    max_width: f32,
+    health_badge: Option<HealthBadge>,
+) {
     // Player icon and name
     ui.horizontal(|ui| {
         ui.push_id(player.steamid.to_u64(), |ui| {
@@ -428,9 +445,12 @@ fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player, max_width
                 }
 
                 let name_width = (column_right - ui.cursor().left()).max(1.0);
-                let label = wrapped_player_name(ui, player, name_width);
-                let response = ui
-                    .add(label)
+                let name = layout_player_name(ui, player, name_width);
+                let response = match health_badge {
+                    Some(badge) => scoreboard_health_badge::show(ui, name, name_width, badge),
+                    None => ui.add(egui::Label::new(name)),
+                };
+                let response = response
                     .on_hover_cursor(CursorIcon::Default)
                     .on_hover_ui_at_pointer(|ui| {
                         add_player_tooltip(ui, player, &app_win.tf2bd_lists)
@@ -442,7 +462,7 @@ fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player, max_width
     });
 }
 
-fn wrapped_player_name(ui: &Ui, player: &Player, max_width: f32) -> egui::Label {
+fn layout_player_name(ui: &Ui, player: &Player, max_width: f32) -> std::sync::Arc<egui::Galley> {
     let job = LayoutJob::simple(
         player.name.clone(),
         egui::TextStyle::Body.resolve(ui.style()),
@@ -450,7 +470,7 @@ fn wrapped_player_name(ui: &Ui, player: &Player, max_width: f32) -> egui::Label 
         max_width,
     );
     // Pass a galley so Label uses the column's width even during Grid's sizing pass.
-    egui::Label::new(ui.painter().layout_job(job))
+    ui.painter().layout_job(job)
 }
 
 fn show_player_avatar(app_win: &mut AppWin, ui: &mut Ui, player: &Player) {
@@ -481,10 +501,16 @@ fn handle_player_click(app_win: &mut AppWin, steamid: SteamID, response: &egui::
     }
 }
 
-fn add_team_symbol(app_win: &mut AppWin, ui: &mut Ui, self_steamid: SteamID, player: &Player) {
+fn add_team_symbol(
+    app_win: &mut AppWin,
+    ui: &mut Ui,
+    self_steamid: SteamID,
+    player: &Player,
+    class: Option<PlayerClass>,
+) {
     ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
         ui.horizontal(|ui| {
-            let icon_bounds = add_player_class_symbol(ui, player);
+            let icon_bounds = add_player_class_symbol(ui, class);
             if app_win.app_settings.show_friendship_indicators {
                 app_win
                     .friendship_positions
@@ -551,6 +577,10 @@ mod tests {
                                 assert_centered_headings(&output);
                                 assert_full_width_stripes(&output, &bounds, ctx.pixels_per_point());
                                 assert_death_indicators(&output, count.min(1) * 2);
+                                let badges = output.shapes.iter().filter(|shape| {
+                                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "+45")
+                                });
+                                assert_eq!(badges.count(), if count > 1 { 2 } else { 0 });
                                 if count > 0 && width == 1000.0 {
                                     assert_player_names_wrap_when_needed(&output);
                                 }
@@ -576,7 +606,7 @@ mod tests {
         let now = jiff::Timestamp::now();
         let recent_account = now - jiff::SignedDuration::from_hours(30 * 24);
         let older_account = now - jiff::SignedDuration::from_hours(3650 * 24);
-        (0..12)
+        let mut players: Vec<_> = (0..12)
             .map(|index| Player {
                 name: if index == 0 {
                     LONG_PLAYER_NAME.to_owned()
@@ -626,7 +656,16 @@ mod tests {
                 }],
                 ..Default::default()
             })
-            .collect()
+            .collect();
+        players[1].health = Some(245);
+        players[1].kills_with.insert(
+            0,
+            crate::tf2::lobby::PlayerKill {
+                weapon: "rocketlauncher".into(),
+                crit: false,
+            },
+        );
+        players
     }
 
     fn render_scoreboard_frame(

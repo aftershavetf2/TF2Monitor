@@ -7,13 +7,12 @@ use eframe::emath::GuiRounding;
 
 pub(super) const SYMBOL_SIZE: f32 = 25.0;
 
-fn inferred_class(player: &Player) -> Option<PlayerClass> {
+pub(super) fn inferred_class(player: &Player) -> Option<PlayerClass> {
     infer_player_class(player.kills_with.iter().map(|kill| kill.weapon.as_str()))
 }
 
 /// Draw the estimated class and return the bounds used to paint its symbol.
-pub fn add_player_class_symbol(ui: &mut Ui, player: &Player) -> Rect {
-    let class = inferred_class(player);
+pub(super) fn add_player_class_symbol(ui: &mut Ui, class: Option<PlayerClass>) -> Rect {
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(SYMBOL_SIZE), Sense::hover());
     let rect = rect.round_to_pixels(ui.pixels_per_point());
     let tooltip = match class {
@@ -129,9 +128,9 @@ mod tests {
             ui.allocate_ui_with_layout(
                 egui::vec2(120.0, SYMBOL_SIZE),
                 egui::Layout::top_down_justified(egui::Align::Center),
-                |ui| icon_bounds = add_player_class_symbol(ui, &player(&["rocketlauncher"])),
+                |ui| icon_bounds = add_player_class_symbol(ui, Some(PlayerClass::Soldier)),
             );
-            let unknown = add_player_class_symbol(ui, &player(&[]));
+            let unknown = add_player_class_symbol(ui, None);
             assert_eq!(icon_bounds.size(), egui::Vec2::splat(SYMBOL_SIZE));
             assert_eq!(unknown.size(), icon_bounds.size());
         });

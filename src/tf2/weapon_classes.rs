@@ -27,6 +27,17 @@ pub enum PlayerClass {
 }
 
 impl PlayerClass {
+    /// Base health with the class's stock loadout.
+    pub fn base_health(self) -> u32 {
+        match self {
+            Self::Scout | Self::Engineer | Self::Sniper | Self::Spy => 125,
+            Self::Medic => 150,
+            Self::Pyro | Self::Demoman => 175,
+            Self::Soldier => 200,
+            Self::Heavy => 300,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Scout => "Scout",

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 /// RCON thread delays
 pub const RCON_DELAY: Duration = Duration::from_millis(100);
-pub const RCON_LOOP_DELAY: Duration = Duration::from_millis(2000);
+pub const RCON_LOOP_DELAY: Duration = Duration::from_millis(1000);
 
 /// Lobby thread delay
 pub const LOBBY_LOOP_DELAY: Duration = Duration::from_millis(20);
