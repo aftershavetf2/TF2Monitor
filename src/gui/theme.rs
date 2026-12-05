@@ -531,7 +531,7 @@ mod tests {
                             "Uneven braille width at U+{codepoint:04X} in {font:?}"
                         );
                     }
-                    assert!(fonts.has_glyphs(&font, "😀🔥👍💖⭐"));
+                    assert!(fonts.has_glyphs(&font, "😀🔥👍💖⭐🕱"));
                     let galley = fonts.layout_no_wrap("⠀⠀⣠⣿⠿⠛\n⠀⣾⡿⠁ 😀🔥".into(), font, TEXT);
                     assert_eq!(galley.rows.len(), 2);
                 }

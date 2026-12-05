@@ -424,7 +424,8 @@ fn add_player_name(app_win: &mut AppWin, ui: &mut Ui, player: &Player, max_width
                 show_player_avatar(app_win, ui, player);
 
                 if player.alive == Some(false) {
-                    ui.colored_label(Color32::WHITE, "☠").on_hover_text("Dead");
+                    ui.colored_label(Color32::WHITE, egui::RichText::new("🕱").size(18.0))
+                        .on_hover_text("Dead");
                 }
 
                 let name_width = (column_right - ui.cursor().left()).max(1.0);
@@ -752,13 +753,21 @@ mod tests {
             let egui::Shape::Text(skull) = &shape.shape else {
                 continue;
             };
-            if skull.galley.text() != "☠" {
+            if skull.galley.text() != "🕱" {
                 continue;
             }
 
+            let skull_rect = egui::Rect::from_min_size(skull.pos, skull.galley.size());
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(row)
+                    if row.fill == super::super::theme::TABLE_ROW_DARK
+                        && row.rect.contains_rect(skull_rect))
+            }));
             assert!(output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(name)
                     if name.galley.text() == LONG_PLAYER_NAME
+                        && skull.galley.job.sections[0].format.font_id.size
+                            > name.galley.job.sections[0].format.font_id.size
                         && skull.pos.x + skull.galley.size().x <= name.pos.x
                         && name.pos.x - skull.pos.x <= skull.galley.size().x + COLUMN_SPACING + 1.0)
             }));
