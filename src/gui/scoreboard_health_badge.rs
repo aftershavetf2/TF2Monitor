@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Color32, Galley, Layout, Pos2, Rect, Response, S
 const MINT: Color32 = Color32::from_rgb(157, 241, 203);
 const OVERHEAL_FILL: Color32 = Color32::from_rgb(33, 72, 59);
 const LOW_HEALTH_FILL: Color32 = Color32::from_rgb(77, 48, 36);
-const UNKNOWN_CLASS_FILL: Color32 = Color32::from_gray(76);
+const NEUTRAL_FILL: Color32 = Color32::from_gray(76);
 const BADGE_GAP: f32 = 4.0;
 
 #[derive(Clone, Copy)]
@@ -24,9 +24,6 @@ impl HealthBadge {
         let health = player.health?;
         let comparison =
             class.map(|class| (class, i64::from(health) - i64::from(class.base_health())));
-        if matches!(comparison, Some((_, 0))) {
-            return None;
-        }
         Some(Self { health, comparison })
     }
 
@@ -34,6 +31,13 @@ impl HealthBadge {
         let Some((class, amount)) = self.comparison else {
             return format!("{} HP · Class unknown", self.health);
         };
+        if amount == 0 {
+            return format!(
+                "{} HP · At estimated {} base health",
+                self.health,
+                class.name()
+            );
+        }
         let direction = if amount > 0 { "above" } else { "below" };
         format!(
             "{} HP · {} {direction} estimated {} base health",
@@ -51,17 +55,13 @@ pub(super) fn show(
     health_badge: HealthBadge,
 ) -> Response {
     let above_base = matches!(health_badge.comparison, Some((_, amount)) if amount > 0);
-    let (label, text_color, fill) = match health_badge.comparison {
-        Some((_, amount)) if amount > 0 => (format!("{amount:+}"), MINT, OVERHEAL_FILL),
-        Some((_, amount)) => (amount.to_string(), ORANGE, LOW_HEALTH_FILL),
-        None => (
-            health_badge.health.to_string(),
-            theme::TEXT,
-            UNKNOWN_CLASS_FILL,
-        ),
+    let (text_color, fill) = match health_badge.comparison {
+        Some((_, amount)) if amount > 0 => (MINT, OVERHEAL_FILL),
+        Some((_, amount)) if amount < 0 => (ORANGE, LOW_HEALTH_FILL),
+        _ => (theme::TEXT, NEUTRAL_FILL),
     };
     let badge_text = ui.painter().layout_no_wrap(
-        label,
+        health_badge.health.to_string(),
         egui::TextStyle::Small.resolve(ui.style()),
         text_color,
     );
@@ -151,7 +151,12 @@ mod tests {
                 Some(PlayerClass::Heavy),
                 Some(Some(-55)),
             ),
-            (Some(true), Some(200), Some(PlayerClass::Soldier), None),
+            (
+                Some(true),
+                Some(200),
+                Some(PlayerClass::Soldier),
+                Some(Some(0)),
+            ),
             (Some(false), Some(245), Some(PlayerClass::Soldier), None),
             (None, Some(245), Some(PlayerClass::Soldier), None),
             (Some(true), None, Some(PlayerClass::Soldier), None),
@@ -175,30 +180,16 @@ mod tests {
     fn badge_stays_after_the_name_and_moves_as_a_unit_when_space_runs_out() {
         let ctx = egui::Context::default();
         super::super::theme::install(&ctx);
-        for (width, fits_inline, fill, text_color, label, health, amount) in [
-            (160.0, true, OVERHEAL_FILL, MINT, "+45", 245, Some(45)),
-            (50.0, false, OVERHEAL_FILL, MINT, "+45", 245, Some(45)),
-            (160.0, true, LOW_HEALTH_FILL, ORANGE, "-45", 155, Some(-45)),
-            (50.0, false, LOW_HEALTH_FILL, ORANGE, "-45", 155, Some(-45)),
-            (
-                160.0,
-                true,
-                UNKNOWN_CLASS_FILL,
-                theme::TEXT,
-                "245",
-                245,
-                None,
-            ),
-            (
-                50.0,
-                false,
-                UNKNOWN_CLASS_FILL,
-                theme::TEXT,
-                "245",
-                245,
-                None,
-            ),
+        for (width, fits_inline, fill, text_color, health, amount) in [
+            (160.0, true, OVERHEAL_FILL, MINT, 245, Some(45)),
+            (50.0, false, OVERHEAL_FILL, MINT, 245, Some(45)),
+            (160.0, true, LOW_HEALTH_FILL, ORANGE, 155, Some(-45)),
+            (50.0, false, LOW_HEALTH_FILL, ORANGE, 155, Some(-45)),
+            (160.0, true, NEUTRAL_FILL, theme::TEXT, 200, Some(0)),
+            (160.0, true, NEUTRAL_FILL, theme::TEXT, 245, None),
+            (50.0, false, NEUTRAL_FILL, theme::TEXT, 245, None),
         ] {
+            let label = health.to_string();
             let mut last_line = Rect::NOTHING;
             let output = super::super::tests::run_ui(&ctx, Default::default(), |root_ui| {
                 egui::CentralPanel::default().show(root_ui, |ui| {

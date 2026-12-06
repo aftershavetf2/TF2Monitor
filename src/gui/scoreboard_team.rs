@@ -578,7 +578,10 @@ mod tests {
                                 assert_full_width_stripes(&output, &bounds, ctx.pixels_per_point());
                                 assert_death_indicators(&output, count.min(1) * 2);
                                 let badges = output.shapes.iter().filter(|shape| {
-                                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "+45")
+                                    matches!(&shape.shape, egui::Shape::Text(text)
+                                        if text.galley.text() == "245"
+                                            && text.galley.job.sections[0].format.font_id.size
+                                                == egui::TextStyle::Small.resolve(&ctx.global_style()).size)
                                 });
                                 assert_eq!(badges.count(), if count > 1 { 2 } else { 0 });
                                 if count > 0 && width == 1000.0 {
