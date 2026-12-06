@@ -55,9 +55,7 @@ fn show_team_scoreboard(
     show_team_totals(ui, players, app_win.app_settings.show_crits);
 
     // Base columns: team, player, kills, deaths, age, hours, info.
-    let num_columns = 7
-        + usize::from(app_win.app_settings.show_ping)
-        + usize::from(app_win.app_settings.show_health);
+    let num_columns = 7 + usize::from(app_win.app_settings.show_ping);
     let margin = ROW_SIDE_PADDING_PX / ui.ctx().pixels_per_point();
     let outer_bounds = ui.available_rect_before_wrap();
     let bounds = outer_bounds.shrink2(egui::vec2(margin, 0.0));
@@ -155,11 +153,6 @@ fn show_scoreboard_header(
             header_label(ui, &mut headings, "Ping").on_hover_text("Ping in milliseconds");
         });
     }
-    if settings.show_health {
-        ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
-            header_label(ui, &mut headings, "Health").on_hover_text("Current health");
-        });
-    }
     // Measure from inside the final cell so its left margin does not inflate the width.
     let remaining_width = team_right - ui.available_rect_before_wrap().left();
     let info_width = remaining_width.max(0.0);
@@ -205,14 +198,13 @@ fn show_player_row(
     let row_top = ui.cursor().top();
     let background = ui.painter().add(egui::Shape::Noop);
     let class = inferred_class(player);
+    let health_badge = if app_win.app_settings.show_health {
+        HealthBadge::for_player(player, class)
+    } else {
+        None
+    };
     add_team_symbol(app_win, ui, app_win.self_steamid, player, class);
-    add_player_name(
-        app_win,
-        ui,
-        player,
-        column_widths.player,
-        HealthBadge::for_player(player, class),
-    );
+    add_player_name(app_win, ui, player, column_widths.player, health_badge);
 
     show_kills(ui, player, app_win.app_settings.show_crits);
     show_deaths(ui, player, app_win.app_settings.show_crits);
@@ -231,19 +223,6 @@ fn show_player_row(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(format!("{}", player.ping_ms))
                 .on_hover_text_at_pointer("ms");
-        });
-    }
-
-    if app_win.app_settings.show_health {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if player.alive == Some(true)
-                && let Some(health) = player.health
-            {
-                ui.label(format!("{}", health))
-                    .on_hover_text_at_pointer("Current health");
-            } else {
-                show_empty_value(ui);
-            }
         });
     }
 
@@ -577,13 +556,16 @@ mod tests {
                                 assert_centered_headings(&output);
                                 assert_full_width_stripes(&output, &bounds, ctx.pixels_per_point());
                                 assert_death_indicators(&output, count.min(1) * 2);
-                                let badges = output.shapes.iter().filter(|shape| {
+                                let health_values = output.shapes.iter().filter(|shape| {
                                     matches!(&shape.shape, egui::Shape::Text(text)
-                                        if text.galley.text() == "245"
-                                            && text.galley.job.sections[0].format.font_id.size
-                                                == egui::TextStyle::Small.resolve(&ctx.global_style()).size)
+                                        if text.galley.text() == "245")
                                 });
-                                assert_eq!(badges.count(), if count > 1 { 2 } else { 0 });
+                                let expected_badges = if count > 1 && app.app_settings.show_health {
+                                    2
+                                } else {
+                                    0
+                                };
+                                assert_eq!(health_values.count(), expected_badges);
                                 if count > 0 && width == 1000.0 {
                                     assert_player_names_wrap_when_needed(&output);
                                 }
@@ -725,10 +707,8 @@ mod tests {
             .unwrap();
         for shape in &output.shapes {
             if let egui::Shape::Text(text) = &shape.shape
-                && [
-                    "Player", "Kills", "Deaths", "Age", "Hours", "Ping", "Health", "Info",
-                ]
-                .contains(&text.galley.text())
+                && ["Player", "Kills", "Deaths", "Age", "Hours", "Ping", "Info"]
+                    .contains(&text.galley.text())
             {
                 assert!(
                     (text.pos.y + text.galley.size().y / 2.0 - header_center).abs() < 0.01,
