@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use super::{colors::ORANGE, theme};
+use super::theme;
 use crate::tf2::{lobby::Player, weapon_classes::PlayerClass};
 use eframe::egui::{self, Align, Color32, Galley, Layout, Pos2, Rect, Response, Sense, Ui};
 
 const MINT: Color32 = Color32::from_rgb(157, 241, 203);
 const OVERHEAL_FILL: Color32 = Color32::from_rgb(33, 72, 59);
-const LOW_HEALTH_FILL: Color32 = Color32::from_rgb(77, 48, 36);
+const LOW_HEALTH_TEXT: Color32 = Color32::from_rgb(255, 215, 94);
+const LOW_HEALTH_FILL: Color32 = Color32::from_rgb(150, 59, 37);
 const NEUTRAL_FILL: Color32 = Color32::from_gray(76);
 const BADGE_GAP: f32 = 4.0;
 
@@ -57,7 +58,7 @@ pub(super) fn show(
     let above_base = matches!(health_badge.comparison, Some((_, amount)) if amount > 0);
     let (text_color, fill) = match health_badge.comparison {
         Some((_, amount)) if amount > 0 => (MINT, OVERHEAL_FILL),
-        Some((_, amount)) if amount < 0 => (ORANGE, LOW_HEALTH_FILL),
+        Some((_, amount)) if amount < 0 => (LOW_HEALTH_TEXT, LOW_HEALTH_FILL),
         _ => (theme::TEXT, NEUTRAL_FILL),
     };
     let badge_text = ui.painter().layout_no_wrap(
@@ -183,8 +184,22 @@ mod tests {
         for (width, fits_inline, fill, text_color, health, amount) in [
             (160.0, true, OVERHEAL_FILL, MINT, 245, Some(45)),
             (50.0, false, OVERHEAL_FILL, MINT, 245, Some(45)),
-            (160.0, true, LOW_HEALTH_FILL, ORANGE, 155, Some(-45)),
-            (50.0, false, LOW_HEALTH_FILL, ORANGE, 155, Some(-45)),
+            (
+                160.0,
+                true,
+                LOW_HEALTH_FILL,
+                LOW_HEALTH_TEXT,
+                155,
+                Some(-45),
+            ),
+            (
+                50.0,
+                false,
+                LOW_HEALTH_FILL,
+                LOW_HEALTH_TEXT,
+                155,
+                Some(-45),
+            ),
             (160.0, true, NEUTRAL_FILL, theme::TEXT, 200, Some(0)),
             (160.0, true, NEUTRAL_FILL, theme::TEXT, 245, None),
             (50.0, false, NEUTRAL_FILL, theme::TEXT, 245, None),
