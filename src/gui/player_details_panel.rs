@@ -5,7 +5,7 @@ use super::{
 use crate::{
     models::{
         AppWin,
-        player_profile::{FetchStatus, ProfileCommentsError},
+        player_profile::{FetchStatus, PlayerProfile, ProfileCommentsError},
         steamid::SteamID,
     },
     tf2::lobby::{Player, PlayerKill, Tf2PlayMinutes},
@@ -79,31 +79,16 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
         }
     };
     let live = app_win.lobby.get_player(None, Some(steamid));
-    let mut display = profile.display_player();
-    if let Some(live) = live.filter(|player| !player.name.trim().is_empty()) {
-        display.name = live.name.clone();
-    }
-    display.reputation = app_win
-        .profile_reputations
-        .get(&steamid)
-        .cloned()
-        .or_else(|| live.and_then(|p| p.reputation.clone()));
+    let display = prepare_display_player(app_win, &profile, live);
     let player = &display;
     let status = app_win.profile_status.get(&steamid);
-    let (loading, missing) = match status {
-        None | Some(FetchStatus::Loading) => (true, "Loading…"),
-        Some(FetchStatus::TimedOut) => (false, "Profile update timed out"),
-        Some(FetchStatus::CacheIncomplete) => (false, "Missing from the local database"),
-        Some(FetchStatus::CacheWriteFailed) => (false, "Could not update the local database"),
-        Some(FetchStatus::Unavailable) => (false, "Steam Web API key is missing"),
-        Some(FetchStatus::Ready) => (false, "Not available"),
-    };
+
     if let Some(live) = live {
         add_player_kick_buttons(app_win, live, ui);
     }
     ui.add_space(8.0);
 
-    add_profile_summary(player, ui, loading, missing);
+    add_profile_summary(player, ui, status);
 
     ui.label("");
 
@@ -132,19 +117,45 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
 
     ui.label("");
 
-    let comments_error = match app_win.profile_comments_errors.get(&steamid) {
-        Some(ProfileCommentsError::SteamCommunity) => {
-            Some("Could not fetch comments from Steam Community.")
+    add_player_comments(
+        player,
+        ui,
+        status,
+        app_win.profile_comments_errors.get(&steamid),
+    );
+}
+
+fn prepare_display_player(
+    app_win: &AppWin,
+    profile: &PlayerProfile,
+    live: Option<&Player>,
+) -> Player {
+    let mut player = profile.display_player();
+    if let Some(live) = live.filter(|player| !player.name.trim().is_empty()) {
+        player.name = live.name.clone();
+    }
+    player.reputation = app_win
+        .profile_reputations
+        .get(&profile.steamid)
+        .cloned()
+        .or_else(|| live.and_then(|player| player.reputation.clone()));
+    player
+}
+
+fn add_player_comments(
+    player: &Player,
+    ui: &mut Ui,
+    status: Option<&FetchStatus>,
+    error: Option<&ProfileCommentsError>,
+) {
+    let comments_error = error.map(|error| match error {
+        ProfileCommentsError::SteamCommunity => "Could not fetch comments from Steam Community.",
+        ProfileCommentsError::PrivateProfile => "This Steam profile is private.",
+        ProfileCommentsError::RateLimited => {
+            "Steam Community is limiting comment requests. Retrying later."
         }
-        Some(ProfileCommentsError::PrivateProfile) => Some("This Steam profile is private."),
-        Some(ProfileCommentsError::RateLimited) => {
-            Some("Steam Community is limiting comment requests. Retrying later.")
-        }
-        Some(ProfileCommentsError::CacheWrite) => {
-            Some("Could not save comments to the local database.")
-        }
-        None => None,
-    };
+        ProfileCommentsError::CacheWrite => "Could not save comments to the local database.",
+    });
     let comments_placeholder = match status {
         None | Some(FetchStatus::Loading) => "Loading comments from Steam Community…",
         Some(FetchStatus::Unavailable) => "A Steam Web API key is required to fetch comments.",
@@ -154,7 +165,19 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
     add_profile_comments(player, ui, comments_placeholder, comments_error);
 }
 
-fn add_profile_summary(player: &Player, ui: &mut Ui, loading: bool, missing: &str) {
+fn profile_summary_status(status: Option<&FetchStatus>) -> (bool, &'static str) {
+    match status {
+        None | Some(FetchStatus::Loading) => (true, "Loading…"),
+        Some(FetchStatus::TimedOut) => (false, "Profile update timed out"),
+        Some(FetchStatus::CacheIncomplete) => (false, "Missing from the local database"),
+        Some(FetchStatus::CacheWriteFailed) => (false, "Could not update the local database"),
+        Some(FetchStatus::Unavailable) => (false, "Steam Web API key is missing"),
+        Some(FetchStatus::Ready) => (false, "Not available"),
+    }
+}
+
+fn add_profile_summary(player: &Player, ui: &mut Ui, status: Option<&FetchStatus>) {
+    let (loading, missing) = profile_summary_status(status);
     ui.horizontal(|ui| {
         if let Some(steam_info) = &player.steam_info {
             add_player_avatar(ui, &steam_info.avatar_full);
