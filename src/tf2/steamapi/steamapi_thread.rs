@@ -1,5 +1,5 @@
 use super::{
-    SteamApi, SteamProfileComment,
+    SteamApi, SteamApiPlayer, SteamProfileComment,
     get_steam_comments::{CommentsFetchError, get_steam_profile_comments},
 };
 use crate::config::{
@@ -261,106 +261,103 @@ impl SteamApiThread {
         let mut summaries_to_fetch = Vec::new();
         let current_time = Timestamp::now().as_second();
 
-        for player in lobby.players.iter() {
-            if player.steam_info.is_none() {
-                // Check database
-                if let Ok(mut conn) = self.db.get()
-                    && let Ok(Some(account)) =
-                        queries::get_account_by_steam_id(&mut conn, player.steamid.to_u64() as i64)
-                    && account.last_updated > 0
-                {
-                    let is_outdated =
-                        current_time - account.last_updated > DB_CACHE_TTL_ACCOUNT_SECONDS;
-
-                    // Convert database account to PlayerSteamInfo
-                    let account_age = account.created_date.map(|seconds| {
-                        Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH)
-                    });
-
-                    let summary = PlayerSteamInfo {
-                        steamid: player.steamid,
-                        public_profile: account.public_profile,
-                        avatar_thumb: account.avatar_thumb_url.clone(),
-                        avatar_full: account.avatar_full_url.clone(),
-                        account_age,
-                    };
-
-                    if is_outdated {
-                        // Send cached data first so UI has something to show
-                        log::info!(
-                            "Sending outdated cached data for {}, will refresh",
-                            player.name
-                        );
-                        self.send(SteamApiMsg::PlayerSummary(summary));
-                        // Mark for refresh
-                        summaries_to_fetch.push(player.steamid);
-                    } else {
-                        // Data is fresh, use it
-                        // log::info!("Fetched from database summary of {}", player.name);
-                        self.send(SteamApiMsg::PlayerSummary(summary));
-                    }
-                    continue;
-                }
-
-                // No cache hit, bulk fetch from Steam API below
+        for player in &lobby.players {
+            if player.steam_info.is_none() && !self.send_cached_summary(player, current_time) {
                 summaries_to_fetch.push(player.steamid);
             }
         }
 
-        if !summaries_to_fetch.is_empty()
-            && let Ok(infos) = self.steam_api.get_player_summaries(summaries_to_fetch)
+        if summaries_to_fetch.is_empty() {
+            return;
+        }
+        let Ok(infos) = self.steam_api.get_player_summaries(summaries_to_fetch) else {
+            return;
+        };
+        for info in infos {
+            self.apply_live_summary(lobby, info);
+        }
+    }
+
+    /// Sends cached profile details and returns whether they can be used without a live fetch.
+    fn send_cached_summary(&mut self, player: &Player, current_time: i64) -> bool {
+        let Ok(mut conn) = self.db.get() else {
+            return false;
+        };
+        let steamid = player.steamid;
+        let Ok(Some(account)) =
+            queries::get_account_by_steam_id(&mut conn, steamid.to_u64() as i64)
+        else {
+            return false;
+        };
+        if account.last_updated <= 0 {
+            return false;
+        }
+
+        let is_outdated = current_time - account.last_updated > DB_CACHE_TTL_ACCOUNT_SECONDS;
+        if is_outdated {
+            log::info!(
+                "Sending outdated cached data for {}, will refresh",
+                player.name
+            );
+        }
+        let summary = PlayerSteamInfo {
+            steamid,
+            public_profile: account.public_profile,
+            avatar_thumb: account.avatar_thumb_url,
+            avatar_full: account.avatar_full_url,
+            account_age: account
+                .created_date
+                .map(|seconds| Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH)),
+        };
+        self.send(SteamApiMsg::PlayerSummary(summary));
+        !is_outdated
+    }
+
+    fn apply_live_summary(&mut self, lobby: &Lobby, info: SteamApiPlayer) {
+        let Some(steamid) = SteamID::from_u64_string(&info.steamid) else {
+            return;
+        };
+        let account_age = info.get_account_age();
+        let name = if info.personaname.is_empty() {
+            lobby.get_player(None, Some(steamid)).map_or_else(
+                || steamid.to_u64().to_string(),
+                |player| player.name.clone(),
+            )
+        } else {
+            info.personaname
+        };
+        let summary = PlayerSteamInfo {
+            steamid,
+            public_profile: matches!(info.communityvisibilitystate, 3),
+            avatar_thumb: info.avatar,
+            avatar_full: info.avatarfull,
+            account_age,
+        };
+        self.send(SteamApiMsg::PlayerSummary(summary.clone()));
+        self.save_summary(summary, name);
+    }
+
+    fn save_summary(&self, summary: PlayerSteamInfo, name: String) {
+        let Ok(mut conn) = self.db.get() else {
+            return;
+        };
+        let steamid = summary.steamid;
+        let new_account = NewAccount {
+            steam_id: steamid.to_u64() as i64,
+            name,
+            created_date: summary.account_age.map(|timestamp| timestamp.as_second()),
+            avatar_thumb_url: summary.avatar_thumb,
+            avatar_full_url: summary.avatar_full,
+            public_profile: summary.public_profile,
+            last_updated: Timestamp::now().as_second(),
+            friends_fetched: None,
+            comments_fetched: None,
+            playtimes_fetched: None,
+            steam_bans_last_fetched: None,
+        };
+        if let Err(error) = self.persisted(steamid, queries::upsert_account(&mut conn, new_account))
         {
-            for info in infos {
-                if let Some(steamid) = SteamID::from_u64_string(&info.steamid) {
-                    let fetched_name = if info.personaname.is_empty() {
-                        lobby
-                            .get_player(None, Some(steamid))
-                            .map_or_else(|| steamid.to_u64().to_string(), |p| p.name.clone())
-                    } else {
-                        info.personaname.clone()
-                    };
-                    let public_profile = matches!(info.communityvisibilitystate, 3);
-                    let account_age = info.get_account_age();
-
-                    let info = PlayerSteamInfo {
-                        steamid,
-                        public_profile,
-                        // name: info.personaname.clone(),
-                        avatar_thumb: info.avatar.clone(),
-                        // avatarmedium: info.avatarmedium.clone(),
-                        avatar_full: info.avatarfull.clone(),
-                        account_age,
-                    };
-
-                    // Send to lobby
-                    self.send(SteamApiMsg::PlayerSummary(info.clone()));
-
-                    // Persist to database
-                    if let Ok(mut conn) = self.db.get() {
-                        let created_date = account_age.map(|timestamp| timestamp.as_second());
-
-                        let new_account = NewAccount {
-                            steam_id: steamid.to_u64() as i64,
-                            name: fetched_name,
-                            created_date,
-                            avatar_thumb_url: info.avatar_thumb.clone(),
-                            avatar_full_url: info.avatar_full.clone(),
-                            public_profile: info.public_profile,
-                            last_updated: Timestamp::now().as_second(),
-                            friends_fetched: None,
-                            comments_fetched: None,
-                            playtimes_fetched: None,
-                            steam_bans_last_fetched: None,
-                        };
-
-                        if let Err(e) =
-                            self.persisted(steamid, queries::upsert_account(&mut conn, new_account))
-                        {
-                            log::error!("Failed to persist account {}: {}", steamid.to_u64(), e);
-                        }
-                    }
-                }
-            }
+            log::error!("Failed to persist account {}: {error}", steamid.to_u64());
         }
     }
 
@@ -944,6 +941,59 @@ mod profile_tests {
             matches!(events.try_recv().unwrap(), ProfileEvent::FetchStatus(value, FetchStatus::CacheWriteFailed) if value == id)
         );
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn summary_cache_skips_placeholders_and_sends_stale_profiles() {
+        let app = test_app();
+        let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        seed_account(&app, steamid, "Placeholder");
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        let mut lobby = app.shared_lobby.get();
+        lobby.players.push(Player {
+            steamid,
+            name: "Lobby player".into(),
+            ..Default::default()
+        });
+        let player = &lobby.players[0];
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
+
+        assert!(!worker.send_cached_summary(player, 100));
+        assert!(messages.try_recv().is_err());
+
+        worker.apply_live_summary(
+            &lobby,
+            SteamApiPlayer {
+                steamid: steamid.to_u64().to_string(),
+                personaname: String::new(),
+                communityvisibilitystate: 3,
+                avatar: "thumb.png".into(),
+                avatarfull: "full.png".into(),
+                timecreated: Some(50),
+            },
+        );
+        let account =
+            queries::get_account_by_steam_id(&mut app.db.get().unwrap(), steamid.to_u64() as i64)
+                .unwrap()
+                .unwrap();
+        assert_eq!(account.name, "Lobby player");
+        let expiry = account.last_updated + DB_CACHE_TTL_ACCOUNT_SECONDS;
+        assert!(worker.send_cached_summary(player, expiry));
+        assert!(!worker.send_cached_summary(player, expiry + 1));
+
+        for _ in 0..3 {
+            let SteamApiMsg::PlayerSummary(summary) = messages.try_recv().unwrap() else {
+                panic!("Expected a player summary");
+            };
+            assert_eq!(summary.steamid, steamid);
+            assert!(summary.public_profile);
+            assert_eq!(summary.avatar_thumb, "thumb.png");
+            assert_eq!(summary.avatar_full, "full.png");
+            assert_eq!(
+                summary.account_age,
+                Some(Timestamp::from_second(50).unwrap())
+            );
+        }
     }
 
     #[test]
