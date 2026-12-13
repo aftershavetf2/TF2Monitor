@@ -2,6 +2,8 @@
 use crate::models::AppWin;
 use eframe::egui::{self, CursorIcon, ResizeDirection, Sense, ViewportCommand};
 
+const WINDOW_CONTROL_WIDTH: f32 = 42.0;
+
 pub fn show(root_ui: &mut egui::Ui, app: &mut AppWin) {
     let ctx = &root_ui.ctx().clone();
     let panel = egui::Panel::top("title_bar")
@@ -27,9 +29,25 @@ pub fn show(root_ui: &mut egui::Ui, app: &mut AppWin) {
 pub fn contents(ui: &mut egui::Ui, title: &str) -> [egui::Response; 3] {
     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     let height = 26.0;
-    let width = (ui.available_width() - 126.0 - ui.spacing().item_spacing.x).max(0.0);
+    let width =
+        (ui.available_width() - 3.0 * WINDOW_CONTROL_WIDTH - ui.spacing().item_spacing.x).max(0.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
+
+    paint_title(ui, rect, title);
+    if response.double_clicked_by(egui::PointerButton::Primary) {
+        ui.ctx()
+            .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    } else if response.drag_started_by(egui::PointerButton::Primary) {
+        // Wait for movement so the native drag loop does not consume clicks
+        // before egui can recognize a double-click.
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    sync_native_title(ui.ctx(), title);
+    add_window_controls(ui, height, maximized)
+}
+
+fn paint_title(ui: &egui::Ui, rect: egui::Rect, title: &str) {
     let center = egui::pos2(ui.ctx().content_rect().center().x, rect.center().y);
     let text_rect = rect.shrink2(egui::vec2(12.0, 0.0));
     let half_width = (center.x - text_rect.left())
@@ -48,16 +66,11 @@ pub fn contents(ui: &mut egui::Ui, title: &str) -> [egui::Response; 3] {
         ui.painter()
             .galley(center - text.size() / 2.0, text, ui.visuals().text_color());
     }
-    if response.double_clicked_by(egui::PointerButton::Primary) {
-        ui.ctx()
-            .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-    } else if response.drag_started_by(egui::PointerButton::Primary) {
-        // Wait for movement so the native drag loop does not consume clicks
-        // before egui can recognize a double-click.
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-    }
-    // Updating the native title also keeps task switchers and accessibility in sync.
-    let changed = ui.ctx().data_mut(|data| {
+}
+
+// Updating the native title also keeps task switchers and accessibility in sync.
+fn sync_native_title(ctx: &egui::Context, title: &str) {
+    let changed = ctx.data_mut(|data| {
         let id = egui::Id::unique("native_window_title");
         if data.get_temp::<String>(id).as_deref() != Some(title) {
             data.insert_temp(id, title.to_owned());
@@ -67,9 +80,11 @@ pub fn contents(ui: &mut egui::Ui, title: &str) -> [egui::Response; 3] {
         }
     });
     if changed {
-        ui.ctx()
-            .send_viewport_cmd(ViewportCommand::Title(title.into()));
+        ctx.send_viewport_cmd(ViewportCommand::Title(title.into()));
     }
+}
+
+fn add_window_controls(ui: &mut egui::Ui, height: f32, maximized: bool) -> [egui::Response; 3] {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         [
@@ -82,7 +97,8 @@ pub fn contents(ui: &mut egui::Ui, title: &str) -> [egui::Response; 3] {
             ("×", "Close", ViewportCommand::Close),
         ]
         .map(|(symbol, name, command)| {
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(42.0, height), Sense::click());
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(WINDOW_CONTROL_WIDTH, height), Sense::click());
             if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
                 ui.painter().rect_filled(rect, 0.0, super::theme::HOVER);
             }
