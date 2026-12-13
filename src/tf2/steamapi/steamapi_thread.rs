@@ -694,11 +694,14 @@ impl SteamApiThread {
         );
         let steamid = player.steamid.to_u64();
 
-        let mut ids: Vec<SteamID> = Vec::new();
-        for offset in 1..NEIGHBORHOOD_SIZE {
-            ids.push(SteamID::from_u64(steamid - offset));
-            ids.push(SteamID::from_u64(steamid + offset));
-        }
+        let ids: Vec<SteamID> = (1..NEIGHBORHOOD_SIZE)
+            .flat_map(|offset| {
+                [
+                    SteamID::from_u64(steamid - offset),
+                    SteamID::from_u64(steamid + offset),
+                ]
+            })
+            .collect();
 
         let age = match find_neighbor_account_age(
             player.steamid,
