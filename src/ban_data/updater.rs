@@ -65,54 +65,14 @@ fn hex_digest(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Stage and hash the exact compressed bytes, then verify the decompressed JSON.
 fn download(
     client: &Client,
     url: &str,
     path: &Path,
     community: &Community,
 ) -> Result<Vec<ExportBan>> {
-    let result = (|| {
-        let mut response = client
-            .get(url)
-            .send()?
-            .error_for_status()?
-            .take(community.gzip.bytes + 1);
-        let mut file = File::create(path)?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let count = response.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            bytes += count as u64;
-            hasher.update(&buffer[..count]);
-            file.write_all(&buffer[..count])?;
-        }
-        if bytes != community.gzip.bytes
-            || !hex_digest(&hasher.finalize()).eq_ignore_ascii_case(&community.gzip.sha256)
-        {
-            return Err(format!("Compressed size or SHA-256 mismatch for {}", community.id).into());
-        }
-        file.sync_all()?;
-        drop(file);
-        let mut raw = Vec::new();
-        GzDecoder::new(File::open(path)?)
-            .take(community.bytes + 1)
-            .read_to_end(&mut raw)?;
-        if raw.len() as u64 != community.bytes
-            || !hex_digest(&Sha256::digest(&raw)).eq_ignore_ascii_case(&community.sha256)
-        {
-            return Err(format!("JSON size or SHA-256 mismatch for {}", community.id).into());
-        }
-        let bans: Vec<ExportBan> = serde_json::from_slice(&raw)?;
-        if bans.len() != community.ban_count {
-            return Err(format!("Ban count mismatch for {}", community.id).into());
-        }
-        Ok(bans)
-    })();
+    let result = stage_compressed_snapshot(client, url, path, community)
+        .and_then(|()| read_verified_bans(path, community));
     // Downloads are temporary; the database is the durable local snapshot.
     if let Err(error) = fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
@@ -120,6 +80,56 @@ fn download(
         log::warn!("Could not remove ban staging file: {error}");
     }
     result
+}
+
+fn stage_compressed_snapshot(
+    client: &Client,
+    url: &str,
+    path: &Path,
+    community: &Community,
+) -> Result<()> {
+    let mut response = client
+        .get(url)
+        .send()?
+        .error_for_status()?
+        .take(community.gzip.bytes + 1);
+    let mut file = File::create(path)?;
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = response.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        bytes += count as u64;
+        hasher.update(&buffer[..count]);
+        file.write_all(&buffer[..count])?;
+    }
+    if bytes != community.gzip.bytes
+        || !hex_digest(&hasher.finalize()).eq_ignore_ascii_case(&community.gzip.sha256)
+    {
+        return Err(format!("Compressed size or SHA-256 mismatch for {}", community.id).into());
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read_verified_bans(path: &Path, community: &Community) -> Result<Vec<ExportBan>> {
+    let mut raw = Vec::new();
+    GzDecoder::new(File::open(path)?)
+        .take(community.bytes + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 != community.bytes
+        || !hex_digest(&Sha256::digest(&raw)).eq_ignore_ascii_case(&community.sha256)
+    {
+        return Err(format!("JSON size or SHA-256 mismatch for {}", community.id).into());
+    }
+    let bans: Vec<ExportBan> = serde_json::from_slice(&raw)?;
+    if bans.len() != community.ban_count {
+        return Err(format!("Ban count mismatch for {}", community.id).into());
+    }
+    Ok(bans)
 }
 
 fn update(
