@@ -1,0 +1,5 @@
+default_job = "run-release"
+
+[jobs.run-release]
+command = ["cargo", "run", "--release"]
+need_stdout = true
