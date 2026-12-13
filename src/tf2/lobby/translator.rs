@@ -21,6 +21,12 @@ struct Beam {
     log_probability: f32,
 }
 
+struct BeamCandidate {
+    parent: usize,
+    token: u32,
+    log_probability: f32,
+}
+
 struct DecoderContext {
     encoded: Tensor,
     pad_id: Tensor,
@@ -205,44 +211,25 @@ impl Translator {
         let mut best: Option<(f32, Vec<u32>)> = None;
 
         for position in 0..self.config.max_position_embeddings {
-            let mut candidates = Vec::new();
-            for (parent, beam) in beams.iter_mut().enumerate() {
-                let scores = decoder.scores(&mut beam.model, beam.tokens[position], position)?;
-                let mut ranked: Vec<_> = log_softmax(&scores, 0)?
-                    .to_vec1::<f32>()?
-                    .into_iter()
-                    .enumerate()
-                    .collect();
-                // Each parent can contribute one EOS and at most BEAM_WIDTH continuations.
-                let count = BEAM_WIDTH + 1;
-                ranked.select_nth_unstable_by(count - 1, |a, b| b.1.total_cmp(&a.1));
-                candidates.extend(
-                    ranked
-                        .into_iter()
-                        .take(count)
-                        .map(|(token, score)| (parent, token as u32, beam.log_probability + score)),
-                );
-            }
-            candidates.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
-
+            let candidates = rank_beam_candidates(decoder, &mut beams, position)?;
             let mut next = Vec::new();
-            for (rank, (parent, token, log_probability)) in candidates.into_iter().enumerate() {
-                let beam = &beams[parent];
-                if token == self.config.eos_token_id {
+            for (rank, candidate) in candidates.into_iter().enumerate() {
+                let beam = &beams[candidate.parent];
+                if candidate.token == self.config.eos_token_id {
                     if rank < BEAM_WIDTH {
                         finished += 1;
-                        let score = log_probability / beam.tokens.len() as f32;
+                        let score = candidate.log_probability / beam.tokens.len() as f32;
                         if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
                             best = Some((score, beam.tokens[1..].to_vec()));
                         }
                     }
                 } else {
                     let mut tokens = beam.tokens.clone();
-                    tokens.push(token);
+                    tokens.push(candidate.token);
                     next.push(Beam {
                         model: beam.model.clone(),
                         tokens,
-                        log_probability,
+                        log_probability: candidate.log_probability,
                     });
                     if next.len() == BEAM_WIDTH {
                         break;
@@ -258,6 +245,37 @@ impl Translator {
         best.map(|(_, tokens)| tokens)
             .context("Translation reached the OPUS-MT length limit")
     }
+}
+
+fn rank_beam_candidates(
+    decoder: &DecoderContext,
+    beams: &mut [Beam],
+    position: usize,
+) -> Result<Vec<BeamCandidate>> {
+    let mut candidates = Vec::new();
+    for (parent, beam) in beams.iter_mut().enumerate() {
+        let scores = decoder.scores(&mut beam.model, beam.tokens[position], position)?;
+        let mut ranked: Vec<_> = log_softmax(&scores, 0)?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .enumerate()
+            .collect();
+        // Each parent can contribute one EOS and at most BEAM_WIDTH continuations.
+        let count = BEAM_WIDTH + 1;
+        ranked.select_nth_unstable_by(count - 1, |a, b| b.1.total_cmp(&a.1));
+        candidates.extend(
+            ranked
+                .into_iter()
+                .take(count)
+                .map(|(token, score)| BeamCandidate {
+                    parent,
+                    token: token as u32,
+                    log_probability: beam.log_probability + score,
+                }),
+        );
+    }
+    candidates.sort_unstable_by(|a, b| b.log_probability.total_cmp(&a.log_probability));
+    Ok(candidates)
 }
 
 fn load_marian_model(config: &Config, weights_path: &Path) -> Result<MTModel> {
