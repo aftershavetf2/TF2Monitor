@@ -239,6 +239,7 @@ fn show_player_database_filters(ui: &mut Ui, app_win: &mut AppWin) {
     }
 
     ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         for player_attribute in PLAYER_DATABASE_FILTERS {
             let mut enabled = app_win.player_database_filters.contains(&player_attribute);
             if theme::flag_checkbox(ui, &mut enabled, player_attribute).changed() {
@@ -402,6 +403,42 @@ fn player_matches_filters(
 mod tests {
     use super::*;
     use crate::models::player_profile::{seed_account, test_app};
+
+    #[test]
+    fn flag_filters_wrap_between_checkboxes_at_narrow_widths() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = test_app();
+        let width = 310.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            ..Default::default()
+        };
+        let output = super::super::tests::run_ui(&ctx, input, |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                show_player_database_filters(ui, &mut app);
+            });
+        });
+
+        let rows = PLAYER_DATABASE_FILTERS.map(|flag| {
+            let (_, label) = crate::tf2::lobby::player_attribute_description(flag);
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing flag filter {label}"));
+            assert_eq!(text.galley.rows.len(), 1, "{label}");
+            assert!(text.pos.x + text.galley.size().x <= width, "{label}");
+            text.pos.y
+        });
+        assert!(rows[5] > rows[0], "Flag filters use multiple rows");
+    }
 
     #[test]
     fn player_database_reuses_rows_and_filters_until_their_inputs_change() {
