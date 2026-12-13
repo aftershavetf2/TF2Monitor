@@ -112,6 +112,135 @@ fn status_row_shows_tf2_log_and_rcon_state() {
 }
 
 #[test]
+fn friends_header_toggles_from_the_space_between_the_title_and_chevron() {
+    use crate::{models::steamid::SteamID, tf2::lobby::friendships::KnownFriend};
+    use std::collections::HashMap;
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
+    let friends = HashMap::from([(
+        SteamID::from_u64(76561197960265730),
+        KnownFriend {
+            name: Some("Friend Row".into()),
+            removal_observed_at: None,
+        },
+    )]);
+    let open = std::cell::Cell::new(false);
+    let frame = |events| {
+        run_ui(&ctx, input(events, 1.0, false, false), |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                super::friend_list::show(ui, &open, &friends);
+            });
+        })
+    };
+    let has_friend = |output: &egui::FullOutput| {
+        text_shapes(output).any(|text| text.galley.text() == "Friend Row")
+    };
+
+    let closed = frame(vec![]);
+    let title = text_shapes(&closed)
+        .find(|text| text.galley.text() == "Friends (1)")
+        .expect("Friends header is visible while closed");
+    let blank_space = Pos2::new(600.0, title.pos.y + title.galley.size().y / 2.0);
+    assert!(!has_friend(&closed));
+
+    frame(pointer(blank_space, true));
+    frame(pointer(blank_space, false));
+    assert!(has_friend(&frame(vec![])));
+
+    frame(pointer(blank_space, true));
+    frame(pointer(blank_space, false));
+    assert!(!has_friend(&frame(vec![])));
+}
+
+#[test]
+fn profile_comments_header_keeps_its_state_when_switching_players() {
+    use crate::{
+        db::{entities::NewComment, queries},
+        models::{
+            player_profile::{seed_account, test_app},
+            steamid::{MIN_STEAMID64, SteamID},
+        },
+    };
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
+    let mut app = test_app();
+    let first = SteamID::from_u64(MIN_STEAMID64 + 1);
+    let second = SteamID::from_u64(MIN_STEAMID64 + 2);
+    let empty = SteamID::from_u64(MIN_STEAMID64 + 3);
+    for (id, comment) in [
+        (first, "First profile comment"),
+        (second, "Second profile comment"),
+    ] {
+        seed_account(&app, id, "Profile owner");
+        queries::insert_comment(
+            &mut app.db.get().unwrap(),
+            NewComment {
+                steam_id: id.to_u64() as i64,
+                writer_steam_id: id.to_u64() as i64,
+                writer_name: "Comment author".into(),
+                writer_avatar_thumb: String::new(),
+                comment: comment.into(),
+                created_date: 100,
+                deleted_date: None,
+            },
+        )
+        .unwrap();
+    }
+    seed_account(&app, empty, "Profile without comments");
+    queries::update_account_comments_fetched(
+        &mut app.db.get().unwrap(),
+        empty.to_u64() as i64,
+        100,
+    )
+    .unwrap();
+
+    let frame = |app: &mut crate::models::AppWin, events| {
+        let mut raw = input(events, 1.0, false, false);
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 1200.0)));
+        run_ui(&ctx, raw, |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                super::player_details_panel::add_player_details_panel(app, ui);
+            });
+        })
+    };
+    let has_text = |output: &egui::FullOutput, label: &str| {
+        text_shapes(output).any(|text| text.galley.text() == label)
+    };
+    let header_blank_space = |output: &egui::FullOutput| {
+        let heading = text_shapes(output)
+            .find(|text| text.galley.text() == "Profile Comments (1)")
+            .expect("Profile Comments header is visible");
+        Pos2::new(900.0, heading.pos.y + heading.galley.size().y / 2.0)
+    };
+
+    app.set_selected_player(first);
+    let opened = frame(&mut app, vec![]);
+    assert!(has_text(&opened, "First profile comment"));
+    let click = header_blank_space(&opened);
+    frame(&mut app, pointer(click, true));
+    frame(&mut app, pointer(click, false));
+    assert!(!has_text(&frame(&mut app, vec![]), "First profile comment"));
+
+    app.set_selected_player(second);
+    let closed = frame(&mut app, vec![]);
+    assert!(!has_text(&closed, "Second profile comment"));
+    let click = header_blank_space(&closed);
+    frame(&mut app, pointer(click, true));
+    frame(&mut app, pointer(click, false));
+    assert!(has_text(&frame(&mut app, vec![]), "Second profile comment"));
+
+    app.set_selected_player(first);
+    assert!(has_text(&frame(&mut app, vec![]), "First profile comment"));
+    assert!(!app.player_details_friends_open.get());
+    app.set_selected_player(empty);
+    assert!(has_text(&frame(&mut app, vec![]), "Profile Comments (0)"));
+}
+
+#[test]
 fn clicking_an_uncached_friend_opens_and_requests_their_player_details() {
     use crate::{
         db::{entities::NewFriendship, queries},

@@ -22,7 +22,7 @@ pub struct PlayerProfile {
     pub friends: Option<Arc<HashMap<SteamID, KnownFriend>>>,
     pub playtime: Tf2PlayMinutes,
     pub bans: Option<SteamPlayerBan>,
-    pub comments: Option<Vec<SteamProfileComment>>,
+    pub comments: Option<Arc<[SteamProfileComment]>>,
     pub flags: Vec<PlayerAttribute>,
 }
 
@@ -57,7 +57,6 @@ impl PlayerProfile {
             steam_info: self.steam_info.clone(),
             tf2_play_minutes: self.playtime.clone(),
             steam_bans: self.bans.clone(),
-            profile_comments: self.comments.clone(),
             player_info: Some(PlayerInfo {
                 steamid32: self.steamid.to_steam_id32(),
                 attributes: self.flags.clone(),
@@ -155,12 +154,12 @@ fn load_comments(
     conn: &mut SqliteConnection,
     id: i64,
     account: Option<&Account>,
-) -> QueryResult<Option<Vec<SteamProfileComment>>> {
+) -> QueryResult<Option<Arc<[SteamProfileComment]>>> {
     let comments = load_cached_comments(conn, id)?;
     if comments.is_empty() && !account.is_some_and(|account| account.comments_fetched.is_some()) {
         return Ok(None);
     }
-    Ok(Some(comments))
+    Ok(Some(comments.into()))
 }
 
 pub(crate) fn load_cached_comments(

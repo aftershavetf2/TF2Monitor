@@ -11,6 +11,7 @@ use crate::{
     tf2::lobby::{Player, PlayerKill, Tf2PlayMinutes},
 };
 use eframe::egui::{self, Image, OpenUrl, ScrollArea, Ui, Vec2};
+use std::cell::Cell;
 
 pub fn add_player_details_panel(app_win: &mut AppWin, ui: &mut Ui) {
     ui.heading("Player Details");
@@ -142,14 +143,14 @@ pub fn add_player_details_for_steamid(
 
     ui.label("");
 
-    let selected_friend = profile
-        .friends
-        .as_ref()
-        .and_then(|friends| super::friend_list::show(ui, steamid, friends));
+    let selected_friend = profile.friends.as_ref().and_then(|friends| {
+        super::friend_list::show(ui, &app_win.player_details_friends_open, friends)
+    });
 
     add_player_comments(
-        player,
         ui,
+        &app_win.player_details_comments_open,
+        &profile,
         status,
         app_win.profile_comments_errors.get(&steamid),
     );
@@ -174,8 +175,9 @@ fn prepare_display_player(
 }
 
 fn add_player_comments(
-    player: &Player,
     ui: &mut Ui,
+    open: &Cell<bool>,
+    profile: &PlayerProfile,
     status: Option<&FetchStatus>,
     error: Option<&ProfileCommentsError>,
 ) {
@@ -193,7 +195,13 @@ fn add_player_comments(
         Some(FetchStatus::TimedOut) => "Timed out waiting for profile data.",
         _ => "No comments available in the local database.",
     };
-    add_profile_comments(player, ui, comments_placeholder, comments_error);
+    add_profile_comments(
+        ui,
+        open,
+        profile.comments.as_deref(),
+        comments_placeholder,
+        comments_error,
+    );
 }
 
 fn profile_summary_status(status: Option<&FetchStatus>) -> (bool, &'static str) {

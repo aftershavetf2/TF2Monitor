@@ -5,6 +5,7 @@ pub mod chat;
 pub mod colors;
 pub mod comments;
 pub mod db_statistics_window;
+mod disclosure;
 mod friend_list;
 pub mod friendship_indicators;
 pub mod game_tab;

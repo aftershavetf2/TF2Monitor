@@ -1,11 +1,11 @@
 use crate::{models::steamid::SteamID, tf2::lobby::friendships::KnownFriend};
-use eframe::egui::{self, Ui};
+use eframe::egui::Ui;
 use jiff::{Timestamp, tz::TimeZone};
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, cell::Cell, collections::HashMap};
 
 pub(super) fn show(
     ui: &mut Ui,
-    steamid: SteamID,
+    open: &Cell<bool>,
     friends: &HashMap<SteamID, KnownFriend>,
 ) -> Option<SteamID> {
     if friends.is_empty() {
@@ -13,29 +13,32 @@ pub(super) fn show(
         return None;
     }
 
-    egui::CollapsingHeader::new(
-        egui::RichText::new(format!("Friends ({})", friends.len())).heading(),
+    super::disclosure::show(
+        ui,
+        "friend_list",
+        format!("Friends ({})", friends.len()),
+        open,
+        |ui| show_friends(ui, friends),
     )
-    .id_salt(("friend_list", steamid))
-    .show(ui, |ui| {
-        let mut rows: Vec<_> = friends.iter().collect();
-        rows.sort_by(|(a_id, a), (b_id, b)| {
-            a.name
-                .is_none()
-                .cmp(&b.name.is_none())
-                .then(a.name.cmp(&b.name))
-                .then(a_id.to_u64().cmp(&b_id.to_u64()))
-        });
-        let mut selected = None;
-        for (&id, friend) in rows {
-            if show_friend(ui, id, friend) {
-                selected = Some(id);
-            }
-        }
-        selected
-    })
-    .body_returned
     .flatten()
+}
+
+fn show_friends(ui: &mut Ui, friends: &HashMap<SteamID, KnownFriend>) -> Option<SteamID> {
+    let mut rows: Vec<_> = friends.iter().collect();
+    rows.sort_by(|(a_id, a), (b_id, b)| {
+        a.name
+            .is_none()
+            .cmp(&b.name.is_none())
+            .then(a.name.cmp(&b.name))
+            .then(a_id.to_u64().cmp(&b_id.to_u64()))
+    });
+    let mut selected = None;
+    for (&id, friend) in rows {
+        if show_friend(ui, id, friend) {
+            selected = Some(id);
+        }
+    }
+    selected
 }
 
 fn show_friend(ui: &mut Ui, steamid: SteamID, friend: &KnownFriend) -> bool {
@@ -71,6 +74,7 @@ pub(super) fn removed_tooltip(observed_at: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
 
     #[test]
     fn former_friend_label_shows_the_detection_time_on_hover() {

@@ -1,15 +1,24 @@
-use crate::tf2::{lobby::Player, steamapi::SteamProfileComment};
+use crate::tf2::steamapi::SteamProfileComment;
 use eframe::egui::{self, Color32, OpenUrl, RichText, Sense, Ui};
+use std::cell::Cell;
 
-pub fn add_profile_comments(player: &Player, ui: &mut Ui, placeholder: &str, error: Option<&str>) {
-    ui.vertical(|ui| {
-        ui.heading("Profile Comments");
-
+pub(super) fn add_profile_comments(
+    ui: &mut Ui,
+    open: &Cell<bool>,
+    comments: Option<&[SteamProfileComment]>,
+    placeholder: &str,
+    error: Option<&str>,
+) {
+    let title = match comments {
+        Some(comments) => format!("Profile Comments ({})", comments.len()),
+        None => "Profile Comments".into(),
+    };
+    let _ = super::disclosure::show(ui, "profile_comments", title, open, |ui| {
         if let Some(error) = error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
 
-        match &player.profile_comments {
+        match comments {
             Some(comments) if !comments.is_empty() => {
                 ui.push_id("comments", |ui| {
                     for (index, comment) in comments.iter().enumerate() {

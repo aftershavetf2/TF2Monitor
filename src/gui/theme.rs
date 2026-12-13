@@ -43,6 +43,7 @@ const PLAYER_FLAG_CLASSES: [(PlayerAttribute, &str); 6] = [
     (PlayerAttribute::Exploiter, "tf2monitor:flag_exploiter"),
 ];
 const SECONDARY_BUTTON: ClassName = ClassName::from_static("tf2monitor:secondary_button");
+const DISCLOSURE_BUTTON: ClassName = ClassName::from_static("tf2monitor:disclosure_button");
 const TAB_BUTTON: ClassName = ClassName::from_static("tf2monitor:tab_button");
 pub(super) const CHECKMARK_SIZE: f32 = 8.0;
 pub(super) const CHECKMARK_STROKE: Stroke = Stroke {
@@ -212,6 +213,12 @@ pub(super) fn secondary_button<'a>(label: impl egui::IntoAtoms<'a>) -> egui::But
     egui::Button::new(label).with_class(SECONDARY_BUTTON)
 }
 
+pub(super) fn disclosure_button<'a>(content: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    egui::Button::new(content)
+        .frame(true)
+        .with_class(DISCLOSURE_BUTTON)
+}
+
 pub(super) fn tab_bar<'a, T: PartialEq>(
     ui: &mut egui::Ui,
     selected: &mut T,
@@ -304,6 +311,14 @@ impl StyleProvider<ButtonStyle> for WidgetTheme {
                 }
                 WidgetState::Hovered | WidgetState::Active => frame.stroke.color = ACCENT,
             }
+        } else if args.classes.has_class(&DISCLOSURE_BUTTON) {
+            style.atom_layout.align2 = Some(egui::Align2::LEFT_CENTER);
+            let frame = &mut style.atom_layout.frame;
+            (frame.fill, frame.stroke.color) = match args.state {
+                WidgetState::Inactive | WidgetState::Noninteractive => (CARD_FILL, BORDER),
+                WidgetState::Hovered => (TABLE_ROW_LIGHT, SEPARATOR),
+                WidgetState::Active => (TABLE_ROW_LIGHT, ACCENT),
+            };
         } else if args.classes.has_class(&TAB_BUTTON) {
             let frame = &mut style.atom_layout.frame;
             frame.fill = match args.state {

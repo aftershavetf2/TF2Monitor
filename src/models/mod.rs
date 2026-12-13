@@ -17,6 +17,7 @@ use crate::{
 };
 use eframe::egui::Pos2;
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
@@ -47,6 +48,8 @@ pub struct AppWin {
     pub self_steamid: SteamID,
     pub selected_player: Option<SteamID>,
     pub open_player_details_windows: Vec<SteamID>,
+    pub(crate) player_details_friends_open: Cell<bool>,
+    pub(crate) player_details_comments_open: Cell<bool>,
     pub spectating: bool,
 
     // When drawing the scoreboard, we remember the center positions of each player's team indicator.
@@ -119,6 +122,8 @@ impl AppWin {
             self_steamid: settings.self_steamid64,
             selected_player: None,
             open_player_details_windows: Vec::new(),
+            player_details_friends_open: Cell::new(false),
+            player_details_comments_open: Cell::new(true),
             spectating: false,
 
             friendship_positions: HashMap::new(),
