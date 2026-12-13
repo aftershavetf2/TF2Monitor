@@ -66,6 +66,49 @@ fn settings_masks_the_steam_api_key_and_shows_save_errors() {
     assert!(text_shapes(&output).any(|text| text.galley.text() == masked));
     assert!(text_shapes(&output).any(|text| text.galley.text() == error));
     assert!(text_shapes(&output).all(|text| !text.galley.text().contains(key)));
+    assert!(text_shapes(&output).any(|text| {
+        text.galley.text()
+            == "Restart TF2Monitor after changing the log file path, Steam API key, or RCON settings."
+    }));
+}
+
+#[test]
+fn status_row_shows_tf2_log_and_rcon_state() {
+    use crate::appbus::{LogFileStatus, RconStatus};
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let app = crate::models::player_profile::test_app();
+    let frame = || {
+        run_ui(&ctx, input(vec![], 1.0, false, false), |root| {
+            super::window_status_row::add_status_row(
+                &app,
+                root,
+                &super::background_image::get_background_image_desc(),
+            );
+        })
+    };
+    let output = frame();
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "TF2 Log: Checking"));
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "RCON: Checking"));
+
+    {
+        let mut bus = app.bus.lock().unwrap();
+        bus.logfile_status = Some(("console.log".into(), LogFileStatus::Missing));
+        bus.rcon_status = RconStatus::Unavailable;
+    }
+    let output = frame();
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "TF2 Log: Missing"));
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "RCON: Unavailable"));
+
+    {
+        let mut bus = app.bus.lock().unwrap();
+        bus.logfile_status = Some(("console.log".into(), LogFileStatus::Reading));
+        bus.rcon_status = RconStatus::Responding;
+    }
+    let output = frame();
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "TF2 Log: Reading"));
+    assert!(text_shapes(&output).any(|text| text.galley.text() == "RCON: Responding"));
 }
 
 #[test]

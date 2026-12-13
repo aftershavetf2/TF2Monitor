@@ -32,6 +32,7 @@ pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
             if let Some(error) = &app_win.settings_save_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
+            ui.weak("Restart TF2Monitor after changing the log file path, Steam API key, or RCON settings.");
             let spacing = ui.spacing().item_spacing.y;
             let footer_height = ui.spacing().interact_size.y + 2.0 * spacing;
             let form_height = (ui.available_height() - footer_height).max(0.0);
@@ -142,7 +143,6 @@ fn show_rcon_fields(ui: &mut Ui, temp: &mut TempSettings) -> Option<u16> {
     if password_missing {
         ui.colored_label(ui.visuals().error_fg_color, "Enter the RCON password.");
     }
-    ui.weak("Restart TF2Monitor to apply RCON changes.");
 
     if address_missing || password_missing {
         return None;

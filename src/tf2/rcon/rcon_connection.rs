@@ -1,4 +1,4 @@
-use std::io::prelude::*;
+use std::io::{self, prelude::*};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -77,12 +77,12 @@ impl RConConnection {
         loop {
             let reply = self.read_pkt()?;
             if reply.typ == PKT_TYPE_AUTH_RESPONSE {
-                // TODO: Check for bad auth
-                break;
+                if reply.id == pkt.id {
+                    return Ok(());
+                }
+                return Err(io::Error::other("TF2 rejected RCON authentication.").into());
             }
         }
-
-        Ok(())
     }
 
     pub fn exec_command(&mut self, cmd: &str) -> BoxResult<String> {
@@ -208,5 +208,37 @@ impl RConConnection {
         self.stream.read_exact(&mut buf)?;
 
         Ok(String::from_utf8_lossy(&buf).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn authorization_requires_a_matching_response_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut args = RConArgs::new();
+        args.port = listener.local_addr().unwrap().port();
+
+        for reply_id in [1, u32::MAX] {
+            let mut client = RConConnection::new(&args).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let mut server = RConConnection {
+                args: args.clone(),
+                stream,
+                id: 0,
+            };
+            server
+                .write_pkt(&Pkt {
+                    id: reply_id,
+                    typ: PKT_TYPE_AUTH_RESPONSE,
+                    body: String::new(),
+                })
+                .unwrap();
+            let result = client.authorize();
+            assert_eq!(result.is_ok(), reply_id == 1);
+        }
     }
 }

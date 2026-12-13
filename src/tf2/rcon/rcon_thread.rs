@@ -3,7 +3,10 @@ use crate::config::{RCON_DELAY, RCON_LOOP_DELAY};
 use crate::models::app_settings::AppSettings;
 use crate::tf2::lobby::shared_lobby::SharedLobby;
 use crate::utils::BoxResult;
-use crate::{appbus::AppBus, tf2::rcon::g15_dumpplayer_parser::G15DumpPlayerParser};
+use crate::{
+    appbus::{AppBus, RconStatus},
+    tf2::rcon::g15_dumpplayer_parser::G15DumpPlayerParser,
+};
 use bus::BusReader;
 use std::{
     sync::{Arc, Mutex},
@@ -59,7 +62,13 @@ impl RconThread {
     fn poll_g15(&self, parser: &mut G15DumpPlayerParser) {
         let generation = self.shared_lobby.g15_generation();
         parser.begin_generation(generation);
-        let Some(reply) = self.send_rcon_command("g15_dumpplayer") else {
+        let reply = self.send_rcon_command("g15_dumpplayer");
+        self.bus.lock().unwrap().rcon_status = if reply.is_some() {
+            RconStatus::Responding
+        } else {
+            RconStatus::Unavailable
+        };
+        let Some(reply) = reply else {
             return;
         };
         if self.shared_lobby.g15_generation() != generation {

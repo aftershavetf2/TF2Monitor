@@ -13,6 +13,21 @@ use crate::{
     tf2bd::{Tf2bdMsg, player_lists::SharedMatches},
 };
 use bus::Bus;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LogFileStatus {
+    Reading,
+    Missing,
+    Unreadable,
+}
+
+#[derive(Clone, Copy)]
+pub enum RconStatus {
+    Checking,
+    Responding,
+    Unavailable,
+}
 
 pub struct AppBus {
     pub markings: std::sync::Arc<PlayerMarkings>,
@@ -21,7 +36,9 @@ pub struct AppBus {
     pub profile_requests: std::collections::HashSet<SteamID>,
     pub ban_data: crate::ban_data::Control,
     pub logfile_bus: Bus<ConsoleEvent>,
+    pub logfile_status: Option<(PathBuf, LogFileStatus)>,
     pub rcon_bus: Bus<String>,
+    pub rcon_status: RconStatus,
     pub g15_report_bus: Bus<G15DumpPlayerOutput>,
     pub steamapi_bus: Bus<SteamApiMsg>,
     pub tf2bd_bus: Bus<Tf2bdMsg>,
@@ -54,7 +71,9 @@ impl AppBus {
             profile_requests: Default::default(),
             ban_data: crate::ban_data::Control::default(),
             logfile_bus: Bus::new(10000),
+            logfile_status: None,
             rcon_bus: Bus::new(100),
+            rcon_status: RconStatus::Checking,
             g15_report_bus: Bus::new(100),
             steamapi_bus: Bus::new(10000),
             tf2bd_bus: Bus::new(10000),

@@ -1,13 +1,10 @@
 use super::line_parser::LogLineParser;
-use crate::appbus::AppBus;
+use crate::appbus::{AppBus, LogFileStatus};
 use crate::config::{LOGFILE_FILE_NOT_EXIST_DELAY, LOGFILE_LOOP_DELAY};
 use crate::models::app_settings::AppSettings;
-use crate::utils::BoxResult;
 use fs_err as fs;
-use std::io::Read;
-use std::io::Seek;
-use std::io::SeekFrom;
-use std::path::Path;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -20,7 +17,8 @@ pub fn start(
     stop: mpsc::Receiver<()>,
 ) -> thread::JoinHandle<()> {
     let mut watcher = LogfileWatcher {
-        filename: settings.log_filename.clone(),
+        path: resolve_log_path(&settings.log_filename, std::env::home_dir().as_deref()),
+        status: None,
         last_pos: 0,
         bus: Arc::clone(bus),
     };
@@ -28,9 +26,17 @@ pub fn start(
     thread::spawn(move || watcher.run(stop))
 }
 
-pub struct LogfileWatcher {
-    pub filename: String,
-    pub last_pos: u64,
+fn resolve_log_path(filename: &str, home: Option<&Path>) -> PathBuf {
+    match (Path::new(filename).strip_prefix("~"), home) {
+        (Ok(relative_path), Some(home)) => home.join(relative_path),
+        _ => PathBuf::from(filename),
+    }
+}
+
+struct LogfileWatcher {
+    path: PathBuf,
+    status: Option<LogFileStatus>,
+    last_pos: u64,
 
     bus: Arc<Mutex<AppBus>>,
 }
@@ -38,78 +44,88 @@ pub struct LogfileWatcher {
 impl LogfileWatcher {
     fn run(&mut self, stop: mpsc::Receiver<()>) {
         let parser = LogLineParser::default();
-        log::info!(
-            "Logfile watcher started. Will monitor file: {}",
-            self.filename
-        );
+        log::info!("Monitoring TF2 console log at {}", self.path.display());
 
-        self.goto_last_pos();
-
-        let mut delay = LOGFILE_LOOP_DELAY;
-        while matches!(
-            stop.recv_timeout(delay),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            self.process_new_data(&parser);
-            delay = if Path::new(&self.filename).exists() {
-                LOGFILE_LOOP_DELAY
-            } else {
-                LOGFILE_FILE_NOT_EXIST_DELAY
-            };
-        }
-        if Path::new(&self.filename).exists() {
-            self.process_new_data(&parser);
-        }
-    }
-
-    /// Go to the last position in the file
-    fn goto_last_pos(&mut self) {
-        self.last_pos = 0;
-
-        let file = fs::File::open(self.filename.as_str());
-        if let Ok(file) = file
-            && let Ok(metadata) = file.metadata()
-        {
-            log::info!("Moving to the end of TF2 console.log.");
-
-            self.last_pos = metadata.len();
-        }
-    }
-
-    pub fn process_new_data(&mut self, parser: &LogLineParser) {
-        if !Path::new(&self.filename).exists() {
-            log::warn!(
-                "TF2 console.log file does not exist (yet?), or wrong path? Waiting a bit... Filename: {}",
-                self.filename
-            );
-            return;
-        }
-
-        // log::info!("Processing new data");
-        let new_data = self.read_new_data();
-        if let Ok(new_data) = new_data {
-            let lines: Vec<&str> = new_data.lines().collect();
-            log::debug!("Got {} new lines in the logfile", lines.len());
-            for line in lines {
-                let msg = parser.parse_event(line);
-                if let Some(msg) = msg {
-                    let mut bus = self.bus.lock().unwrap();
-                    bus.send_logline(msg);
-                }
+        // Skip old events only when we can open the log at startup.
+        match self.open_log() {
+            Ok((_, length)) => {
+                self.last_pos = length;
+                self.set_status(LogFileStatus::Reading);
             }
-        } else {
-            log::error!("Error reading new data. Moving to last position in file.");
-            self.goto_last_pos();
+            Err(error) => self.report_read_error(error),
+        }
+
+        loop {
+            let delay = if self.status == Some(LogFileStatus::Missing) {
+                LOGFILE_FILE_NOT_EXIST_DELAY
+            } else {
+                LOGFILE_LOOP_DELAY
+            };
+            if !matches!(
+                stop.recv_timeout(delay),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+            self.process_new_data(&parser);
+        }
+        self.process_new_data(&parser);
+    }
+
+    fn process_new_data(&mut self, parser: &LogLineParser) {
+        let data = match self.read_new_data() {
+            Ok(data) => data,
+            Err(error) => {
+                self.report_read_error(error);
+                return;
+            }
+        };
+        self.set_status(LogFileStatus::Reading);
+        for event in data.lines().filter_map(|line| parser.parse_event(line)) {
+            self.bus.lock().unwrap().send_logline(event);
         }
     }
 
-    fn read_new_data(&mut self) -> BoxResult<String> {
-        let mut file = fs::File::open(self.filename.as_str())?;
+    fn set_status(&mut self, status: LogFileStatus) {
+        if self.status != Some(status) {
+            self.status = Some(status);
+            self.bus.lock().unwrap().logfile_status = Some((self.path.clone(), status));
+        }
+    }
 
-        // Get new file length, if same as old, we're done.
-        let file_len = file.metadata()?.len();
+    fn report_read_error(&mut self, error: io::Error) {
+        let status = if error.kind() == io::ErrorKind::NotFound {
+            self.last_pos = 0;
+            LogFileStatus::Missing
+        } else {
+            LogFileStatus::Unreadable
+        };
+        if self.status != Some(status) {
+            log::warn!(
+                "Could not read the TF2 console log at {}. {error}",
+                self.path.display()
+            );
+        }
+        self.set_status(status);
+    }
+
+    fn open_log(&self) -> io::Result<(fs::File, u64)> {
+        // Reject directories and special files before opening the log.
+        if !fs::metadata(&self.path)?.is_file() {
+            return Err(io::Error::other(
+                "The log path must point to a regular file.",
+            ));
+        }
+        let file = fs::File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        Ok((file, len))
+    }
+
+    fn read_new_data(&mut self) -> io::Result<String> {
+        let (mut file, file_len) = self.open_log()?;
+
         if file_len == self.last_pos {
-            return Ok("".to_string());
+            return Ok(String::new());
         }
 
         // File was truncated, start from beginning
@@ -132,5 +148,45 @@ impl LogfileWatcher {
             .map_or(0, |index| index + 1);
         self.last_pos += complete as u64;
         Ok(String::from_utf8_lossy(&buf[..complete]).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_console_log_path_reports_missing_unreadable_and_reading() {
+        let home =
+            std::env::temp_dir().join(format!("tf2monitor-log-watcher-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let path = resolve_log_path("~/console.log", Some(&home));
+        assert_eq!(path, home.join("console.log"));
+        assert_eq!(
+            resolve_log_path("console.log", Some(&home)),
+            Path::new("console.log")
+        );
+        let bus = Arc::new(Mutex::new(AppBus::default()));
+        let mut watcher = LogfileWatcher {
+            path: path.clone(),
+            status: None,
+            last_pos: 0,
+            bus: Arc::clone(&bus),
+        };
+        let parser = LogLineParser::default();
+
+        let mut poll = || {
+            watcher.process_new_data(&parser);
+            let status = bus.lock().unwrap().logfile_status.clone();
+            status.map(|(_, status)| status)
+        };
+        assert!(poll() == Some(LogFileStatus::Missing));
+        fs::create_dir(&path).unwrap();
+        assert!(poll() == Some(LogFileStatus::Unreadable));
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "A complete log line\n").unwrap();
+        assert!(poll() == Some(LogFileStatus::Reading));
+        assert_eq!(watcher.last_pos, fs::metadata(&path).unwrap().len());
+        fs::remove_dir_all(&home).unwrap();
     }
 }
