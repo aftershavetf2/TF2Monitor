@@ -136,9 +136,9 @@ fn enable_wal(conn: &mut SqliteConnection) -> Result<(), Box<dyn std::error::Err
 /// A pending marker survives interruption between committing cleanup and VACUUM.
 fn remove_legacy_sourcebans(conn: &mut SqliteConnection) -> QueryResult<()> {
     #[derive(QueryableByName)]
-    struct Value {
+    struct MigrationStatus {
         #[diesel(sql_type = diesel::sql_types::BigInt)]
-        value: i64,
+        completed: i64,
     }
     diesel::sql_query(
         "CREATE TABLE IF NOT EXISTS app_migrations (
@@ -148,33 +148,17 @@ fn remove_legacy_sourcebans(conn: &mut SqliteConnection) -> QueryResult<()> {
     )
     .execute(conn)?;
     let completed = diesel::sql_query(
-        "SELECT completed AS value FROM app_migrations WHERE name = 'remove_legacy_sourcebans'",
+        "SELECT completed FROM app_migrations WHERE name = 'remove_legacy_sourcebans'",
     )
-    .get_result::<Value>(conn)
+    .get_result::<MigrationStatus>(conn)
     .optional()?;
-    if completed.as_ref().is_some_and(|row| row.value == 1) {
+    if completed.as_ref().is_some_and(|row| row.completed == 1) {
         return Ok(());
     }
-    let legacy = diesel::sql_query(
-        "SELECT (EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
-            AND name IN ('bans', 'ban_sources')) OR
-            EXISTS(SELECT 1 FROM pragma_table_info('account') WHERE name = 'reputation_fetched')) AS value",
-    ).get_result::<Value>(conn)?.value != 0;
-    conn.transaction::<_, diesel::result::Error, _>(|conn| {
-        diesel::sql_query("DROP TABLE IF EXISTS bans").execute(conn)?;
-        diesel::sql_query("DROP TABLE IF EXISTS ban_sources").execute(conn)?;
-        let column = diesel::sql_query(
-            "SELECT count(*) AS value FROM pragma_table_info('account') WHERE name = 'reputation_fetched'",
-        ).get_result::<Value>(conn)?;
-        if column.value != 0 {
-            diesel::sql_query("ALTER TABLE account DROP COLUMN reputation_fetched").execute(conn)?;
-        }
-        diesel::sql_query(
-            "INSERT OR IGNORE INTO app_migrations (name, completed) VALUES ('remove_legacy_sourcebans', 0)",
-        ).execute(conn)?;
-        Ok(())
-    })?;
-    if legacy || completed.is_some() {
+
+    let needs_compaction = has_legacy_sourcebans_cache(conn)? || completed.is_some();
+    drop_legacy_sourcebans_cache(conn)?;
+    if needs_compaction {
         log::info!("Compacting database after legacy SourceBans cleanup...");
         diesel::sql_query("VACUUM").execute(conn)?;
         // Return the WAL's reclaimed pages to disk as well.
@@ -185,6 +169,38 @@ fn remove_legacy_sourcebans(conn: &mut SqliteConnection) -> QueryResult<()> {
     )
     .execute(conn)?;
     Ok(())
+}
+
+fn has_legacy_sourcebans_cache(conn: &mut SqliteConnection) -> QueryResult<bool> {
+    use diesel::{dsl::sql, select, sql_types::Bool};
+
+    select(sql::<Bool>(
+        "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+            AND name IN ('bans', 'ban_sources')) OR
+         EXISTS(SELECT 1 FROM pragma_table_info('account') WHERE name = 'reputation_fetched')",
+    ))
+    .get_result(conn)
+}
+
+fn drop_legacy_sourcebans_cache(conn: &mut SqliteConnection) -> QueryResult<()> {
+    use diesel::{dsl::sql, select, sql_types::Bool};
+
+    conn.transaction(|conn| {
+        diesel::sql_query("DROP TABLE IF EXISTS bans").execute(conn)?;
+        diesel::sql_query("DROP TABLE IF EXISTS ban_sources").execute(conn)?;
+        let has_reputation_fetched = select(sql::<Bool>(
+            "EXISTS(SELECT 1 FROM pragma_table_info('account') WHERE name = 'reputation_fetched')",
+        ))
+        .get_result(conn)?;
+        if has_reputation_fetched {
+            diesel::sql_query("ALTER TABLE account DROP COLUMN reputation_fetched").execute(conn)?;
+        }
+        diesel::sql_query(
+            "INSERT OR IGNORE INTO app_migrations (name, completed) VALUES ('remove_legacy_sourcebans', 0)",
+        )
+        .execute(conn)?;
+        Ok(())
+    })
 }
 
 /// Creates the database schema and upgrades tables from older installations.
