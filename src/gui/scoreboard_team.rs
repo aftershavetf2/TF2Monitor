@@ -539,50 +539,72 @@ mod tests {
                 app.app_settings.show_weapons = flags & 4 != 0;
                 for count in [0, 1, 12] {
                     let players: Vec<_> = team.iter().take(count).collect();
-                    let mut bounds = [(egui::Rect::NOTHING, egui::Rect::NOTHING); 2];
-                    // Grid measures its contents across frames; also exercise resizing in place.
-                    for width in [1000.0, 1280.0, 1800.0, 2200.0, 1000.0] {
-                        for frame in 0..4 {
-                            let output = render_scoreboard_frame(
-                                &mut app,
-                                &ctx,
-                                &players,
-                                width,
-                                scale,
-                                &mut bounds,
-                            );
-                            assert_account_age_does_not_wrap(&output);
-                            if frame == 3 {
-                                assert_centered_headings(&output);
-                                assert_full_width_stripes(&output, &bounds, ctx.pixels_per_point());
-                                assert_death_indicators(&output, count.min(1) * 2);
-                                let health_values = output.shapes.iter().filter(|shape| {
-                                    matches!(&shape.shape, egui::Shape::Text(text)
-                                        if text.galley.text() == "245")
-                                });
-                                let expected_badges = if count > 1 && app.app_settings.show_health {
-                                    2
-                                } else {
-                                    0
-                                };
-                                assert_eq!(health_values.count(), expected_badges);
-                                if count > 0 && width == 1000.0 {
-                                    assert_player_names_wrap_when_needed(&output);
-                                }
-                                if count > 0 && app.app_settings.show_weapons && width == 1000.0 {
-                                    assert_weapon_wraps_and_badges_stay_intact(&output);
-                                }
-                            }
-                        }
-                        for (grid, expected) in bounds {
-                            assert!(
-                                (grid.right() - expected.right()).abs() <= 1.0
-                                    && (grid.left() - expected.left()).abs() <= 1.0,
-                                "flags={flags}, count={count}, width={width}, scale={scale}: grid={grid:?}, expected={expected:?}"
-                            );
-                        }
-                    }
+                    assert_scoreboard_resizes(&mut app, &ctx, &players, scale, flags);
                 }
+            }
+        }
+    }
+
+    fn assert_scoreboard_resizes(
+        app: &mut AppWin,
+        ctx: &egui::Context,
+        players: &[&Player],
+        scale: f32,
+        flags: u8,
+    ) {
+        let count = players.len();
+        let mut bounds = [(egui::Rect::NOTHING, egui::Rect::NOTHING); 2];
+        // Grid measures its contents across frames; also exercise resizing in place.
+        for width in [1000.0, 1280.0, 1800.0, 2200.0, 1000.0] {
+            for frame in 0..4 {
+                let output = render_scoreboard_frame(app, ctx, players, width, scale, &mut bounds);
+                assert_account_age_does_not_wrap(&output);
+                if frame == 3 {
+                    assert_settled_scoreboard(
+                        &output,
+                        &bounds,
+                        ctx.pixels_per_point(),
+                        &app.app_settings,
+                        count,
+                        width,
+                    );
+                }
+            }
+            for (grid, expected) in bounds {
+                assert!(
+                    (grid.right() - expected.right()).abs() <= 1.0
+                        && (grid.left() - expected.left()).abs() <= 1.0,
+                    "flags={flags}, count={count}, width={width}, scale={scale}: grid={grid:?}, expected={expected:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_settled_scoreboard(
+        output: &egui::FullOutput,
+        bounds: &[(egui::Rect, egui::Rect); 2],
+        pixels: f32,
+        settings: &AppSettings,
+        count: usize,
+        width: f32,
+    ) {
+        assert_centered_headings(output);
+        assert_full_width_stripes(output, bounds, pixels);
+        assert_death_indicators(output, count.min(1) * 2);
+        let health_values = output.shapes.iter().filter(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "245"),
+        );
+        let expected_badges = if count > 1 && settings.show_health {
+            2
+        } else {
+            0
+        };
+        assert_eq!(health_values.count(), expected_badges);
+
+        if count > 0 && width == 1000.0 {
+            assert_player_names_wrap_when_needed(output);
+            if settings.show_weapons {
+                assert_weapon_wraps_and_badges_stay_intact(output);
             }
         }
     }
