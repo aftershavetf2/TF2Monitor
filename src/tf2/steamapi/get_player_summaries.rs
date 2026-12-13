@@ -17,7 +17,7 @@ struct GetPlayerSummariesApiResponse {
 }
 
 pub fn get_player_summaries(
-    steam_api_key: &String,
+    steam_api_key: &str,
     steamids: Vec<SteamID>,
 ) -> Result<Vec<SteamApiPlayer>, Box<dyn Error>> {
     let steamids: Vec<String> = steamids.iter().map(|s| s.to_u64().to_string()).collect();
@@ -28,8 +28,10 @@ pub fn get_player_summaries(
         steam_api_key, steamids
     );
 
-    let response = get(&url)?.error_for_status()?;
-    let players = response.json::<GetPlayerSummariesApiResponse>()?;
+    let players = get(&url)
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(|response| response.json::<GetPlayerSummariesApiResponse>())
+        .map_err(reqwest::Error::without_url)?;
 
     Ok(players.response.players)
 }

@@ -1,9 +1,7 @@
-use super::steamid::SteamID;
+use super::{atomic_json::write_json_atomically, steamid::SteamID};
 use crate::tf2bd::models::PlayerAttribute;
-use crate::utils::BoxResult;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::{self, ErrorKind, prelude::*};
+use std::{io, path::Path};
 
 pub(super) const SETTINGS_FILENAME: &str = "settings.json";
 
@@ -49,7 +47,7 @@ pub struct TranslationOptions {
     pub model: TranslationModel,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct AppSettings {
     pub log_filename: String,
 
@@ -154,74 +152,58 @@ impl AppSettings {
         })
     }
 
-    /// Tries to load the preferences.rust_bot_detector.json file from the current directory.
-    /// If the file don't exist, use default values.
-    pub fn load_or_default() -> Self {
-        match Self::load() {
-            Ok(preferences) => preferences,
-            Err(error) => {
-                log::error!("Error loading settings file: {}.", error);
+    pub fn load_or_default() -> io::Result<Self> {
+        Self::load_or_create(Path::new(SETTINGS_FILENAME))
+    }
 
-                let settings = AppSettings::save_default_settings();
-
-                log::warn!(
-                    "Please edit the {} file and restart the application.",
-                    SETTINGS_FILENAME
-                );
-
-                settings
+    fn load_or_create(path: &Path) -> io::Result<Self> {
+        let contents = match fs_err::read(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut defaults = Self::default();
+                defaults.config_is_ok = defaults.check_config_is_ok();
+                match defaults.write(path, false) {
+                    Ok(()) => return Ok(defaults),
+                    // Another instance may have created the file after the initial read.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        fs_err::read(path)?
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-        }
-    }
+            Err(error) => return Err(error),
+        };
 
-    fn save_default_settings() -> AppSettings {
-        let settings = AppSettings::default();
-
-        let json = serde_json::to_string_pretty(&settings).unwrap();
-        log::info!("Using default values: {}.", json);
-
-        settings.save();
-
-        settings
-    }
-
-    /// Load the settings from the settings.json file.
-    /// If the file does not exist, return the error
-    /// If the file exists but is invalid, log a warning and exit the application.
-    pub fn load() -> BoxResult<AppSettings> {
-        let mut f = File::open(SETTINGS_FILENAME)?;
-        let mut json = String::new();
-        f.read_to_string(&mut json)?;
-        let mut settings: AppSettings = serde_json::from_str(&json).map_err(|e| {
-            Box::new(io::Error::new(
-                ErrorKind::InvalidData,
+        let mut settings: Self = serde_json::from_slice(&contents).map_err(|error| {
+            // Serde errors can include the original value, which may contain a credential.
+            io::Error::new(
+                io::ErrorKind::InvalidData,
                 format!(
-                    "Failed to deserialize settings: {}. Please check your {} file.",
-                    e, SETTINGS_FILENAME
+                    "Invalid settings in {} at line {}, column {}. Repair the file or restore a backup.",
+                    path.display(),
+                    error.line(),
+                    error.column()
                 ),
-            )) as Box<dyn std::error::Error>
+            )
         })?;
-
-        log::info!("Settings loaded from file {}", SETTINGS_FILENAME);
-        log::info!(
-            "Settings: \n{}",
-            serde_json::to_string_pretty(&settings).unwrap()
-        );
-
-        // Check if configuration is complete
         settings.config_is_ok = settings.check_config_is_ok();
-
-        settings.save();
-
+        log::info!("Settings loaded from {}", path.display());
         Ok(settings)
     }
 
-    pub fn save(&self) {
-        let json = serde_json::to_string_pretty(self).unwrap();
-        let mut f = File::create(SETTINGS_FILENAME).unwrap();
-        f.write_all(json.as_bytes()).unwrap();
+    pub fn save(&self) -> io::Result<()> {
+        self.write(Path::new(SETTINGS_FILENAME), true)
+    }
 
-        log::info!("Settings saved to file {}", SETTINGS_FILENAME);
+    fn write(&self, path: &Path, replace: bool) -> io::Result<()> {
+        write_json_atomically(path, self, replace).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Could not save {}. {error}", path.display()),
+            )
+        })?;
+        log::info!("Settings saved to {}", path.display());
+        Ok(())
     }
 
     /// Checks if the configuration is complete enough to run the application.
@@ -305,6 +287,72 @@ pub fn get_current_user_steamid() -> Option<SteamID> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct SettingsDirectory(PathBuf);
+
+    impl SettingsDirectory {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+            let directory = std::env::temp_dir().join(format!(
+                "tf2monitor-settings-{}-{}",
+                std::process::id(),
+                NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join(SETTINGS_FILENAME)
+        }
+    }
+
+    impl Drop for SettingsDirectory {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_settings_are_preserved_and_errors_exclude_credentials() {
+        let directory = SettingsDirectory::new();
+        let path = directory.path();
+        let contents = br#"{"log_filename":"console.log","self_steamid64":"private-value"}"#;
+        fs::write(&path, contents).unwrap();
+
+        let Err(error) = AppSettings::load_or_create(&path) else {
+            panic!("Expected invalid settings to fail to load");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("private-value"));
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+
+    #[test]
+    fn settings_are_created_once_and_replaced_only_on_save() {
+        let directory = SettingsDirectory::new();
+        let path = directory.path();
+        let mut settings = AppSettings::load_or_create(&path).unwrap();
+        let mut original = fs::read(&path).unwrap();
+        original.extend_from_slice(b"  \n");
+        fs::write(&path, &original).unwrap();
+
+        AppSettings::load_or_create(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        settings.steam_api_key = "test-key".into();
+        let error = settings.write(&path, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        settings.write(&path, true).unwrap();
+        assert_eq!(
+            AppSettings::load_or_create(&path).unwrap().steam_api_key,
+            "test-key"
+        );
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
 
     #[test]
     fn a_steam_api_key_is_optional_for_a_complete_configuration() {

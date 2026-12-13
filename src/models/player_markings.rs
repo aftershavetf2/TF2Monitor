@@ -1,12 +1,9 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock},
 };
 
 use diesel::{
@@ -18,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     app_settings::SETTINGS_FILENAME,
+    atomic_json::write_json_atomically,
     steamid::{MIN_STEAMID64, SteamID},
 };
 use crate::{
@@ -436,14 +434,15 @@ fn merge_legacy_list(players: &mut MarkingsSnapshot, bytes: &[u8]) -> Result<()>
 }
 
 fn write_markings(path: &Path, players: &MarkingsSnapshot, replace: bool) -> Result<()> {
-    write_json(
+    write_json_atomically(
         path,
         &Document {
             version: VERSION,
             players,
         },
         replace,
-    )
+    )?;
+    Ok(())
 }
 
 fn write_tf2bd_export(path: &Path, players: &MarkingsSnapshot) -> Result<()> {
@@ -451,74 +450,14 @@ fn write_tf2bd_export(path: &Path, players: &MarkingsSnapshot) -> Result<()> {
         .iter()
         .filter_map(|(&id, marking)| Tf2bdExportPlayer::from_marking(id, marking))
         .collect();
-    write_json(
+    write_json_atomically(
         path,
         &Tf2bdExport {
             schema: TF2BD_SCHEMA,
             players,
         },
         true,
-    )
-}
-
-fn write_json(path: &Path, document: &impl Serialize, replace: bool) -> Result<()> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let (temporary, file) = create_markings_temp_file(directory)?;
-    let result = write_staged_json(file, document).and_then(|()| {
-        if replace {
-            fs::rename(&temporary, path)?;
-        } else {
-            // Publish atomically without overwriting a file at the selected path.
-            fs::hard_link(&temporary, path)?;
-        }
-        Ok(())
-    });
-    if let Err(error) = fs::remove_file(&temporary)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        log::warn!("Could not remove {}: {error}", temporary.display());
-    }
-    #[cfg(unix)]
-    if result.is_ok()
-        && let Err(error) = File::open(directory).and_then(|directory| directory.sync_all())
-    {
-        log::warn!("Could not sync {}: {error}", directory.display());
-    }
-    result
-}
-
-fn create_markings_temp_file(directory: &Path) -> io::Result<(PathBuf, File)> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    loop {
-        let name = format!(
-            ".tf2monitor-markings-{}-{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        );
-        let temporary = directory.join(name);
-        match options.open(&temporary) {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn write_staged_json(mut file: File, document: &impl Serialize) -> Result<()> {
-    serde_json::to_writer_pretty(&mut file, document)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    )?;
     Ok(())
 }
 
@@ -617,6 +556,7 @@ pub fn start(
 mod tests {
     use super::*;
     use diesel::{connection::SimpleConnection, r2d2::ConnectionManager};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture {
         directory: PathBuf,

@@ -1,4 +1,5 @@
 pub mod app_settings;
+mod atomic_json;
 pub mod player_markings;
 pub mod player_profile;
 pub mod steamid;
@@ -21,6 +22,8 @@ pub struct AppWin {
     pub bus: Arc<Mutex<AppBus>>,
 
     pub app_settings: AppSettings,
+    saved_settings: AppSettings,
+    pub settings_save_error: Option<String>,
     pub active_tab: Tab,
     pub overview: OverviewState,
 
@@ -91,6 +94,8 @@ impl AppWin {
             bus: Arc::clone(bus),
 
             app_settings: settings.clone(),
+            saved_settings: settings.clone(),
+            settings_save_error: None,
             active_tab: Tab::default(),
             overview: OverviewState::default(),
 
@@ -171,17 +176,28 @@ impl AppWin {
     }
 
     pub fn updated_settings(&mut self) {
-        log::info!("Saving and broadcasting updated settings");
+        if !self.save_settings(self.app_settings.clone()) {
+            self.app_settings.clone_from(&self.saved_settings);
+        }
+    }
 
-        // Update config_is_ok flag based on current settings
-        self.app_settings.config_is_ok = self.app_settings.check_config_is_ok();
-
-        self.app_settings.save();
+    pub fn save_settings(&mut self, mut settings: AppSettings) -> bool {
+        settings.config_is_ok = settings.check_config_is_ok();
+        if let Err(error) = settings.save() {
+            log::error!("{error}");
+            self.settings_save_error = Some(error.to_string());
+            return false;
+        }
+        self.settings_save_error = None;
+        self.saved_settings.clone_from(&settings);
+        self.self_steamid = settings.self_steamid64;
+        self.app_settings = settings;
         self.bus
             .lock()
             .unwrap()
             .app_event_bus
             .broadcast(AppEventMsg::UpdatedSettings(self.app_settings.clone()));
+        true
     }
 
     pub fn get_latest_lobby(&mut self) {

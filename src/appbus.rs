@@ -75,7 +75,7 @@ impl AppBus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AppEventMsg {
     UpdatedSettings(AppSettings),
 }

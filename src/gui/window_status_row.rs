@@ -11,7 +11,12 @@ pub fn add_status_row(app_win: &AppWin, ui: &mut Ui, _image_desc: &ImageDescript
             lobby.chat.len()
         ));
 
-        // ui.label("Status: Online");
+        if !app_win.settings_window_open
+            && let Some(error) = &app_win.settings_save_error
+        {
+            ui.colored_label(ui.visuals().error_fg_color, "Settings could not be saved")
+                .on_hover_text(error);
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(if cfg!(target_os = "macos") {

@@ -43,6 +43,32 @@ fn commands(output: &egui::FullOutput) -> &[ViewportCommand] {
 }
 
 #[test]
+fn settings_masks_the_steam_api_key_and_shows_save_errors() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = crate::models::player_profile::test_app();
+    let key = "test-steam-api-key";
+    let error = "Could not save settings.json.";
+    app.app_settings.steam_api_key = key.into();
+    app.settings_save_error = Some(error.into());
+    app.settings_window_open = true;
+
+    let mut frame = || {
+        run_ui(&ctx, input(vec![], 1.0, false, false), |_| {
+            super::settings_window::show_settings_window(&mut app, &ctx);
+        })
+    };
+    frame();
+    let output = frame();
+    let masked = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR
+        .to_string()
+        .repeat(key.chars().count());
+    assert!(text_shapes(&output).any(|text| text.galley.text() == masked));
+    assert!(text_shapes(&output).any(|text| text.galley.text() == error));
+    assert!(text_shapes(&output).all(|text| !text.galley.text().contains(key)));
+}
+
+#[test]
 fn kick_buttons_send_votes_only_for_the_current_player() {
     use crate::{
         models::{

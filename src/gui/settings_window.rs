@@ -1,5 +1,9 @@
 use super::theme;
-use crate::models::{AppWin, TempSettings, app_settings::DEFAULT_LOG_FILENAME, steamid::SteamID};
+use crate::models::{
+    AppWin, TempSettings,
+    app_settings::{AppSettings, DEFAULT_LOG_FILENAME},
+    steamid::SteamID,
+};
 use eframe::egui::{self, TextEdit, Ui};
 
 pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
@@ -25,6 +29,9 @@ pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
         .default_width(500.0)
         .default_height(520.0)
         .show(ctx, |ui| {
+            if let Some(error) = &app_win.settings_save_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
             let spacing = ui.spacing().item_spacing.y;
             let footer_height = ui.spacing().interact_size.y + 2.0 * spacing;
             let form_height = (ui.available_height() - footer_height).max(0.0);
@@ -50,10 +57,13 @@ pub fn show_settings_window(app_win: &mut AppWin, ctx: &egui::Context) {
         });
 
     if let Some((steamid, rcon_port)) = validated_settings
-        && let Some(temp) = app_win.temp_settings.take()
+        && let Some(temp) = app_win.temp_settings.as_ref()
     {
-        save_settings(app_win, temp, steamid, rcon_port);
-        app_win.settings_window_open = false;
+        let settings = settings_from_form(&app_win.app_settings, temp, steamid, rcon_port);
+        if app_win.save_settings(settings) {
+            app_win.settings_window_open = false;
+            app_win.temp_settings = None;
+        }
     } else if cancel || !window_open {
         app_win.settings_window_open = false;
         app_win.temp_settings = None;
@@ -79,7 +89,11 @@ fn show_settings_content(ui: &mut Ui, temp: &mut TempSettings) -> Option<(SteamI
     ui.add_space(ui.spacing().item_spacing.y);
     ui.label("Steam API Key")
         .on_hover_text("Optional. Enables profile information from Steam Community.");
-    ui.add(TextEdit::singleline(&mut temp.steam_api_key).desired_width(f32::INFINITY));
+    ui.add(
+        TextEdit::singleline(&mut temp.steam_api_key)
+            .password(true)
+            .desired_width(f32::INFINITY),
+    );
     ui.hyperlink_to(
         "Get a Steam API Key",
         "https://steamcommunity.com/dev/apikey",
@@ -156,15 +170,21 @@ fn parse_steam_id(input: &str) -> Option<SteamID> {
     SteamID::parse_steamid64(input).or_else(|| SteamID::parse_steamid3(input))
 }
 
-fn save_settings(app_win: &mut AppWin, temp: TempSettings, steamid: SteamID, rcon_port: u16) {
-    app_win.app_settings.self_steamid64 = steamid;
-    app_win.app_settings.steam_api_key = temp.steam_api_key;
-    app_win.app_settings.log_filename = temp.log_filename;
-    app_win.app_settings.rcon_ip = temp.rcon_ip.trim().to_owned();
-    app_win.app_settings.rcon_port = rcon_port;
-    app_win.app_settings.rcon_password = temp.rcon_password;
-    app_win.self_steamid = steamid;
-    app_win.updated_settings();
+fn settings_from_form(
+    current: &AppSettings,
+    temp: &TempSettings,
+    steamid: SteamID,
+    rcon_port: u16,
+) -> AppSettings {
+    AppSettings {
+        self_steamid64: steamid,
+        steam_api_key: temp.steam_api_key.clone(),
+        log_filename: temp.log_filename.clone(),
+        rcon_ip: temp.rcon_ip.trim().to_owned(),
+        rcon_port,
+        rcon_password: temp.rcon_password.clone(),
+        ..current.clone()
+    }
 }
 
 #[cfg(test)]
