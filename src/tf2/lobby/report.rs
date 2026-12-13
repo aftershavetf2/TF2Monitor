@@ -223,6 +223,23 @@ impl LobbyReport {
         markings: &MarkingsSnapshot,
         lists: &ListMatches,
     ) -> io::Result<()> {
+        self.write_report_header(&mut out, ended_at, reason, zone)?;
+
+        let mut players: Vec<_> = self.players.iter().collect();
+        players.sort_by_key(|(id, player)| (player.name.as_str(), id.to_u64()));
+        write_players(&mut out, &players, ended_at, markings, lists)?;
+
+        self.write_timeline(&mut out, zone)?;
+        self.write_scoreboard(&mut out, players)
+    }
+
+    fn write_report_header(
+        &self,
+        out: &mut impl Write,
+        ended_at: Timestamp,
+        reason: &str,
+        zone: &TimeZone,
+    ) -> io::Result<()> {
         writeln!(out, "Lobby ID: {}", self.id)?;
         writeln!(out, "Map: {}", self.map.as_deref().unwrap_or("Unknown"))?;
         if let Some(server) = self.server {
@@ -242,22 +259,10 @@ impl LobbyReport {
             out,
             "Ended: {} ({reason})",
             ended_at.display_with_offset(zone.to_offset(ended_at))
-        )?;
+        )
+    }
 
-        let mut players: Vec<_> = self.players.iter().collect();
-        players.sort_by_key(|(id, player)| (player.name.as_str(), id.to_u64()));
-        writeln!(out, "\nPLAYERS ({})", players.len())?;
-        for &(id, player) in &players {
-            writeln!(
-                out,
-                "{}  {}",
-                one_line(&player.name),
-                id.steam_history_url()
-            )?;
-            write_sourcebans(&mut out, player.reputation.as_ref(), ended_at)?;
-            write_tf2bd(&mut out, *id, markings, lists)?;
-        }
-
+    fn write_timeline(&self, out: &mut impl Write, zone: &TimeZone) -> io::Result<()> {
         writeln!(out, "\nTIMELINE (local time)")?;
         for (at, event) in &self.timeline {
             writeln!(
@@ -267,7 +272,7 @@ impl LobbyReport {
             )?;
         }
 
-        self.write_scoreboard(&mut out, players)
+        Ok(())
     }
 
     fn write_scoreboard(
@@ -332,6 +337,27 @@ impl LobbyReport {
         }
         Ok(())
     }
+}
+
+fn write_players(
+    out: &mut impl Write,
+    players: &[(&SteamID, &ReportPlayer)],
+    ended_at: Timestamp,
+    markings: &MarkingsSnapshot,
+    lists: &ListMatches,
+) -> io::Result<()> {
+    writeln!(out, "\nPLAYERS ({})", players.len())?;
+    for &(id, player) in players {
+        writeln!(
+            out,
+            "{}  {}",
+            one_line(&player.name),
+            id.steam_history_url()
+        )?;
+        write_sourcebans(out, player.reputation.as_ref(), ended_at)?;
+        write_tf2bd(out, *id, markings, lists)?;
+    }
+    Ok(())
 }
 
 fn write_sourcebans(
