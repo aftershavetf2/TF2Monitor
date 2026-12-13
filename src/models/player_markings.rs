@@ -462,36 +462,12 @@ fn write_tf2bd_export(path: &Path, players: &MarkingsSnapshot) -> Result<()> {
 }
 
 fn write_json(path: &Path, document: &impl Serialize, replace: bool) -> Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let (temporary, mut file) = loop {
-        let name = format!(
-            ".tf2monitor-markings-{}-{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        );
-        let temporary = directory.join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temporary) {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let result = (|| -> Result<()> {
-        serde_json::to_writer_pretty(&mut file, document)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
+    let (temporary, file) = create_markings_temp_file(directory)?;
+    let result = write_staged_json(file, document).and_then(|()| {
         if replace {
             fs::rename(&temporary, path)?;
         } else {
@@ -499,7 +475,7 @@ fn write_json(path: &Path, document: &impl Serialize, replace: bool) -> Result<(
             fs::hard_link(&temporary, path)?;
         }
         Ok(())
-    })();
+    });
     if let Err(error) = fs::remove_file(&temporary)
         && error.kind() != io::ErrorKind::NotFound
     {
@@ -512,6 +488,38 @@ fn write_json(path: &Path, document: &impl Serialize, replace: bool) -> Result<(
         log::warn!("Could not sync {}: {error}", directory.display());
     }
     result
+}
+
+fn create_markings_temp_file(directory: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    loop {
+        let name = format!(
+            ".tf2monitor-markings-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        );
+        let temporary = directory.join(name);
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn write_staged_json(mut file: File, document: &impl Serialize) -> Result<()> {
+    serde_json::to_writer_pretty(&mut file, document)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
 }
 
 pub type SaveResult = std::result::Result<(), String>;
