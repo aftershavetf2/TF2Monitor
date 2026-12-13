@@ -701,13 +701,15 @@ impl SteamApiThread {
         }
 
         let age = match find_neighbor_account_age(
+            player.steamid,
             || self.steam_api.get_player_summaries(ids.clone()),
             || sleep(STEAMAPI_RETRY_DELAY),
         ) {
             Ok(Some((neighbor, age))) => {
                 log::info!(
-                    "Found a creation date for a neighbor of {}: {neighbor}",
-                    player.name
+                    "Found a creation date for a neighbor of {}: {}",
+                    player.name,
+                    neighbor.to_u64()
                 );
                 AccountAge::Approx(age)
             }
@@ -880,18 +882,15 @@ impl SteamApiThread {
 }
 
 fn find_neighbor_account_age(
+    target: SteamID,
     mut fetch: impl FnMut() -> Result<Vec<SteamApiPlayer>, reqwest::Error>,
     mut wait_before_retry: impl FnMut(),
-) -> Result<Option<(String, Timestamp)>, reqwest::Error> {
+) -> Result<Option<(SteamID, Timestamp)>, reqwest::Error> {
     const MAX_ATTEMPTS: usize = 5;
     let mut attempt = 1;
     loop {
         match fetch() {
-            Ok(accounts) => {
-                return Ok(accounts.into_iter().find_map(|account| {
-                    account.get_account_age().map(|age| (account.steamid, age))
-                }));
-            }
+            Ok(accounts) => return Ok(nearest_neighbor_account_age(target, accounts)),
             Err(error) if attempt < MAX_ATTEMPTS && is_temporary_summary_error(&error) => {
                 log::warn!("Could not fetch neighboring Steam accounts. Will retry. {error}");
                 wait_before_retry();
@@ -900,6 +899,23 @@ fn find_neighbor_account_age(
             Err(error) => return Err(error),
         }
     }
+}
+
+fn nearest_neighbor_account_age(
+    target: SteamID,
+    accounts: Vec<SteamApiPlayer>,
+) -> Option<(SteamID, Timestamp)> {
+    accounts
+        .into_iter()
+        .filter_map(|account| {
+            let neighbor = SteamID::parse_steamid64(&account.steamid)?;
+            let age = account.get_account_age()?;
+            (neighbor != target).then_some((neighbor, age))
+        })
+        .min_by_key(|(neighbor, _)| {
+            let id = neighbor.to_u64();
+            (target.to_u64().abs_diff(id), id)
+        })
 }
 
 fn is_temporary_summary_error(error: &reqwest::Error) -> bool {
@@ -987,11 +1003,48 @@ fn reconcile_friendships(
 mod profile_tests {
     use super::*;
     use crate::models::player_profile::{FetchStatus, ProfileEvent, seed_account, test_app};
+    use crate::models::steamid::MIN_STEAMID64;
+
+    #[test]
+    fn account_age_lookup_uses_the_nearest_usable_neighbor_in_either_response_order() {
+        let target = SteamID::from_u64(MIN_STEAMID64 + 100);
+        let accounts = [
+            (96, Some(1_000_000_000)),
+            (102, Some(1_200_000_000)),
+            (101, None),
+            (100, Some(1_300_000_000)),
+            (98, Some(1_100_000_000)),
+        ]
+        .map(|(offset, date)| {
+            serde_json::from_value::<SteamApiPlayer>(serde_json::json!({
+                "steamid": (MIN_STEAMID64 + offset).to_string(),
+                "communityvisibilitystate": 3,
+                "timecreated": date,
+            }))
+            .unwrap()
+        });
+        let mut reversed = accounts.clone();
+        reversed.reverse();
+        let expected = (
+            SteamID::from_u64(MIN_STEAMID64 + 98),
+            Timestamp::from_second(1_100_000_000).unwrap(),
+        );
+        for response in [accounts, reversed] {
+            let result = find_neighbor_account_age(
+                target,
+                || Ok(response.to_vec()),
+                || panic!("A successful response must not trigger a retry"),
+            )
+            .unwrap();
+            assert_eq!(result, Some(expected));
+        }
+    }
 
     #[test]
     fn account_age_lookup_stops_after_a_successful_response_without_dates() {
         let mut requests = 0;
         let age = find_neighbor_account_age(
+            SteamID::from_u64(MIN_STEAMID64 + 2),
             || {
                 requests += 1;
                 let player = serde_json::from_str(
@@ -1017,6 +1070,7 @@ mod profile_tests {
         .into_iter();
         let mut waits = 0;
         let error = find_neighbor_account_age(
+            SteamID::from_u64(MIN_STEAMID64 + 2),
             || Err(summary_http_error(responses.next().unwrap())),
             || waits += 1,
         )
@@ -1030,6 +1084,7 @@ mod profile_tests {
         let mut requests = 0;
         let mut waits = 0;
         let error = find_neighbor_account_age(
+            SteamID::from_u64(MIN_STEAMID64 + 2),
             || {
                 requests += 1;
                 Err(summary_http_error("503 Service Unavailable"))
