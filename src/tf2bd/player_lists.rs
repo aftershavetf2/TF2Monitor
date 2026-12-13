@@ -585,38 +585,9 @@ impl PlayerLists {
         thread::Builder::new()
             .name("tf2bd-player-lists".into())
             .spawn(move || match request {
-                Request::Add(urls) => {
-                    for url in urls {
-                        let result = download(&client, &url);
-                        if sender.send(DownloadResult::Add(url, result)).is_err() {
-                            break;
-                        }
-                    }
-                }
+                Request::Add(urls) => download_imports(&client, &sender, urls),
                 Request::Update { sources, automatic } => {
-                    for (index, source) in sources {
-                        // Persist the attempt before this source starts network I/O.
-                        let (ready, start) = mpsc::sync_channel(1);
-                        if sender
-                            .send(DownloadResult::BeginUpdate {
-                                index,
-                                automatic,
-                                ready,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        match start.recv() {
-                            Ok(true) => {}
-                            Ok(false) => continue,
-                            Err(_) => break,
-                        }
-                        let result = download_update(&client, source);
-                        if sender.send(DownloadResult::Update(index, result)).is_err() {
-                            break;
-                        }
-                    }
+                    download_updates(&client, &sender, sources, automatic);
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -705,6 +676,46 @@ impl PlayerLists {
         });
         self.rebuild_matches();
         Ok(())
+    }
+}
+
+fn download_imports(client: &Client, sender: &SyncSender<DownloadResult>, urls: Vec<String>) {
+    for url in urls {
+        let result = download(client, &url);
+        if sender.send(DownloadResult::Add(url, result)).is_err() {
+            break;
+        }
+    }
+}
+
+fn download_updates(
+    client: &Client,
+    sender: &SyncSender<DownloadResult>,
+    sources: Vec<(usize, UpdateSource)>,
+    automatic: bool,
+) {
+    for (index, source) in sources {
+        // Persist the attempt before this source starts network I/O.
+        let (ready, start) = mpsc::sync_channel(1);
+        if sender
+            .send(DownloadResult::BeginUpdate {
+                index,
+                automatic,
+                ready,
+            })
+            .is_err()
+        {
+            break;
+        }
+        match start.recv() {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => break,
+        }
+        let result = download_update(client, source);
+        if sender.send(DownloadResult::Update(index, result)).is_err() {
+            break;
+        }
     }
 }
 
