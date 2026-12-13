@@ -2,8 +2,9 @@ use super::LobbyKill;
 use super::chat_translation::ChatTranslation;
 use super::report::LobbyReport;
 use super::shared_lobby::SharedLobby;
-use super::{LobbyChat, Player, PlayerKill};
+use super::{LobbyChat, Player, PlayerKill, PlayerSteamInfo};
 use crate::config::LOBBY_LOOP_DELAY;
+use crate::reputation::Reputation;
 use crate::tf2::lobby::AccountAge;
 use crate::tf2::rcon::{G15DumpPlayerOutput, G15PlayerData};
 use crate::tf2::steamapi::SteamApiMsg;
@@ -278,19 +279,7 @@ impl LobbyThread {
                     });
                 }
                 SteamApiMsg::PlayerSummary(player_steam_info) => {
-                    let steamid = player_steam_info.steamid;
-                    let account_age = player_steam_info.account_age;
-                    self.shared_lobby.update_player(steamid, |player| {
-                        match account_age {
-                            Some(age) => {
-                                player.account_age = AccountAge::Loaded(age);
-                            }
-                            None => {
-                                player.account_age = AccountAge::Private;
-                            }
-                        }
-                        player.steam_info = Some(player_steam_info);
-                    });
+                    self.apply_player_summary(player_steam_info);
                 }
                 SteamApiMsg::Tf2Playtime(steamid, playtime) => {
                     self.shared_lobby.update_player(steamid, |player| {
@@ -313,16 +302,30 @@ impl LobbyThread {
                     });
                 }
                 SteamApiMsg::Reputation(reputation) => {
-                    let steamid = reputation.steamid;
-                    if let Some(report) = &mut self.report {
-                        report.record_reputation(&reputation);
-                    }
-                    self.shared_lobby.update_player(steamid, |player| {
-                        player.reputation = Some(reputation);
-                    });
+                    self.apply_player_reputation(reputation);
                 }
             }
         }
+    }
+
+    fn apply_player_summary(&self, summary: PlayerSteamInfo) {
+        self.shared_lobby.update_player(summary.steamid, |player| {
+            player.account_age = match summary.account_age {
+                Some(age) => AccountAge::Loaded(age),
+                None => AccountAge::Private,
+            };
+            player.steam_info = Some(summary);
+        });
+    }
+
+    fn apply_player_reputation(&mut self, reputation: Reputation) {
+        if let Some(report) = &mut self.report {
+            report.record_reputation(&reputation);
+        }
+        self.shared_lobby
+            .update_player(reputation.steamid, |player| {
+                player.reputation = Some(reputation);
+            });
     }
 
     fn process_logfile_bus(&mut self) {
