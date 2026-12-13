@@ -11,9 +11,9 @@ use crate::{
     reputation::Reputation,
     tf2bd::models::{PlayerAttribute, PlayerInfo},
 };
-use friendships::Friendships;
+use friendships::{Friendships, KnownFriend};
 use jiff::{Timestamp, tz::TimeZone};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default, Debug, Clone)]
 pub struct Lobby {
@@ -108,6 +108,7 @@ pub struct Player {
     pub last_seen: Timestamp,
     pub steam_info: Option<PlayerSteamInfo>,
     pub friends: Option<HashSet<SteamID>>,
+    pub former_friends: HashMap<SteamID, i64>,
     pub tf2_play_minutes: Tf2PlayMinutes,
     pub steam_bans: Option<SteamPlayerBan>,
     pub profile_comments: Option<Vec<SteamProfileComment>>,
@@ -148,6 +149,14 @@ pub struct PlayerSteamInfo {
 }
 
 impl Player {
+    pub fn set_known_friends(&mut self, friends: &HashMap<SteamID, KnownFriend>) {
+        self.friends = Some(friends.keys().copied().collect());
+        self.former_friends = friends
+            .iter()
+            .filter_map(|(&id, friend)| friend.removal_observed_at.map(|at| (id, at)))
+            .collect();
+    }
+
     pub fn has_steam_bans(&self) -> Option<String> {
         if let Some(steam_bans) = &self.steam_bans {
             let has_any_bans = steam_bans.community_banned

@@ -1,11 +1,14 @@
 use diesel::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 use super::entities::{
     Account, Comment, Friendship, Game, NewAccount, NewComment, NewFriendship, NewPlaytime,
     NewSteamBan,
 };
-use super::schema::{account, comments, friendship, manually_added_players, playtime, steam_bans};
-use crate::models::steamid::SteamID;
+use super::schema::{
+    account, comments, friendship, friendship_removal, manually_added_players, playtime, steam_bans,
+};
+use crate::{models::steamid::SteamID, tf2::lobby::friendships::KnownFriend};
 
 /// Get all friendships for a given steam_id.
 ///
@@ -63,6 +66,55 @@ pub fn get_friendships(
     all_friendships.extend(reverse_friendships);
 
     Ok(all_friendships)
+}
+
+pub fn get_friend_ids(
+    conn: &mut SqliteConnection,
+    steamid: SteamID,
+    active_only: bool,
+) -> QueryResult<HashSet<SteamID>> {
+    let id = steamid.to_u64() as i64;
+    Ok(get_friendships(conn, id, active_only)?
+        .into_iter()
+        .map(|friendship| {
+            let friend_id = if friendship.steam_id == id {
+                friendship.friend_steam_id
+            } else {
+                friendship.steam_id
+            };
+            SteamID::from_u64(friend_id as u64)
+        })
+        .collect())
+}
+
+pub fn get_known_friends(
+    conn: &mut SqliteConnection,
+    steamid: SteamID,
+) -> QueryResult<HashMap<SteamID, KnownFriend>> {
+    let id = steamid.to_u64() as i64;
+    let mut friends = HashMap::new();
+    for row in get_friendships(conn, id, false)? {
+        let direct = row.steam_id == id;
+        let friend_id = if direct {
+            row.friend_steam_id
+        } else {
+            row.steam_id
+        };
+        let friend = friends
+            .entry(SteamID::from_u64(friend_id as u64))
+            .or_insert(KnownFriend {
+                name: None,
+                removal_observed_at: row.unfriend_date,
+            });
+        if direct && !row.friend_name.trim().is_empty() && row.friend_name != "Unknown" {
+            friend.name = Some(row.friend_name);
+        }
+        friend.removal_observed_at = friend
+            .removal_observed_at
+            .zip(row.unfriend_date)
+            .map(|(first, second)| first.max(second));
+    }
+    Ok(friends)
 }
 
 pub fn get_account_by_steam_id(
@@ -173,7 +225,7 @@ pub fn upsert_server_name(
 
 /// Insert or update a friendship record.
 /// If the friendship already exists, updates the friend_name and keeps friend_date.
-/// Sets unfriend_date to NULL (reactivates friendship if it was unfriended).
+/// Reactivates both directions of an observed friendship.
 pub fn upsert_friendship(
     conn: &mut SqliteConnection,
     new_friendship: NewFriendship,
@@ -193,6 +245,46 @@ pub fn upsert_friendship(
             dsl::unfriend_date.eq::<Option<i64>>(None),
         ))
         .execute(conn)?;
+    diesel::update(
+        friendship::table.find((new_friendship.friend_steam_id, new_friendship.steam_id)),
+    )
+    .set(dsl::unfriend_date.eq::<Option<i64>>(None))
+    .filter(dsl::unfriend_date.is_not_null())
+    .execute(conn)?;
+    Ok(())
+}
+
+/// Save when an active friendship was first absent from a complete Steam response.
+pub fn record_friendship_removal(
+    conn: &mut SqliteConnection,
+    steam_id: i64,
+    friend_id: i64,
+    observed_at: i64,
+) -> QueryResult<()> {
+    use friendship::dsl;
+
+    let updated = diesel::update(friendship::table)
+        .filter(
+            dsl::steam_id
+                .eq(steam_id)
+                .and(dsl::friend_steam_id.eq(friend_id))
+                .or(dsl::steam_id
+                    .eq(friend_id)
+                    .and(dsl::friend_steam_id.eq(steam_id))),
+        )
+        .filter(dsl::unfriend_date.is_null())
+        .set(dsl::unfriend_date.eq(observed_at))
+        .execute(conn)?;
+    if updated != 0 {
+        diesel::insert_into(friendship_removal::table)
+            .values((
+                friendship_removal::steam_id.eq(steam_id.min(friend_id)),
+                friendship_removal::friend_steam_id.eq(steam_id.max(friend_id)),
+                friendship_removal::observed_at.eq(observed_at),
+            ))
+            .on_conflict_do_nothing()
+            .execute(conn)?;
+    }
     Ok(())
 }
 

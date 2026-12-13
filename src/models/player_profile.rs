@@ -6,20 +6,20 @@ use crate::{
     },
     models::steamid::SteamID,
     tf2::{
-        lobby::{Player, PlayerSteamInfo, Tf2PlayMinutes},
+        lobby::{Player, PlayerSteamInfo, Tf2PlayMinutes, friendships::KnownFriend},
         steamapi::{SteamPlayerBan, SteamProfileComment},
     },
     tf2bd::models::{PlayerAttribute, PlayerInfo},
 };
 use diesel::prelude::*;
-use std::collections::HashSet;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct PlayerProfile {
     pub steamid: SteamID,
     pub name: String,
     pub steam_info: Option<PlayerSteamInfo>,
-    pub friends: Option<HashSet<SteamID>>,
+    pub friends: Option<Arc<HashMap<SteamID, KnownFriend>>>,
     pub playtime: Tf2PlayMinutes,
     pub bans: Option<SteamPlayerBan>,
     pub comments: Option<Vec<SteamProfileComment>>,
@@ -32,7 +32,7 @@ impl PlayerProfile {
             let id = steamid.to_u64() as i64;
             let account = queries::get_account_by_steam_id(conn, id)?;
             let steam_info = cached_steam_info(account.as_ref(), steamid);
-            let friends = load_friends(conn, id, account.as_ref())?;
+            let friends = load_friends(conn, steamid, account.as_ref())?;
             let playtime = load_playtime(conn, id)?;
             let bans = load_steam_bans(conn, steamid)?;
             let comments = load_comments(conn, id, account.as_ref())?;
@@ -51,11 +51,10 @@ impl PlayerProfile {
 
     /// Adapter for existing presentation helpers; never inserted into the lobby.
     pub fn display_player(&self) -> Player {
-        Player {
+        let mut player = Player {
             steamid: self.steamid,
             name: self.name.clone(),
             steam_info: self.steam_info.clone(),
-            friends: self.friends.clone(),
             tf2_play_minutes: self.playtime.clone(),
             steam_bans: self.bans.clone(),
             profile_comments: self.comments.clone(),
@@ -65,7 +64,11 @@ impl PlayerProfile {
                 last_seen: None,
             }),
             ..Default::default()
+        };
+        if let Some(friends) = &self.friends {
+            player.set_known_friends(friends);
         }
+        player
     }
 }
 
@@ -85,26 +88,31 @@ fn cached_steam_info(account: Option<&Account>, steamid: SteamID) -> Option<Play
 
 fn load_friends(
     conn: &mut SqliteConnection,
-    id: i64,
+    steamid: SteamID,
     account: Option<&Account>,
-) -> QueryResult<Option<HashSet<SteamID>>> {
-    let friendships = queries::get_friendships(conn, id, false)?;
-    if friendships.is_empty() && !account.is_some_and(|account| account.friends_fetched.is_some()) {
+) -> QueryResult<Option<Arc<HashMap<SteamID, KnownFriend>>>> {
+    let mut friends = queries::get_known_friends(conn, steamid)?;
+    if friends.is_empty() && !account.is_some_and(|account| account.friends_fetched.is_some()) {
         return Ok(None);
     }
-
-    let friends = friendships
-        .into_iter()
-        .map(|friendship| {
-            let friend_id = if friendship.steam_id == id {
-                friendship.friend_steam_id
-            } else {
-                friendship.steam_id
-            };
-            SteamID::from_u64(friend_id as u64)
-        })
+    let unnamed: Vec<_> = friends
+        .iter()
+        .filter_map(|(&id, friend)| friend.name.is_none().then_some(id.to_u64() as i64))
         .collect();
-    Ok(Some(friends))
+    use schema::account::dsl;
+    for ids in unnamed.chunks(500) {
+        let names = dsl::account
+            .filter(dsl::steam_id.eq_any(ids))
+            .filter(dsl::name.ne("").and(dsl::name.ne("Unknown")))
+            .select((dsl::steam_id, dsl::name))
+            .load::<(i64, String)>(conn)?;
+        for (id, name) in names {
+            if let Some(friend) = friends.get_mut(&SteamID::from_u64(id as u64)) {
+                friend.name = Some(name);
+            }
+        }
+    }
+    Ok(Some(Arc::new(friends)))
 }
 
 fn load_playtime(conn: &mut SqliteConnection, id: i64) -> QueryResult<Tf2PlayMinutes> {

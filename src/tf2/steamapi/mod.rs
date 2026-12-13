@@ -17,19 +17,19 @@ pub(crate) mod resolve_vanity_url;
 pub mod steamapi_thread;
 
 use self::get_player_summaries::get_player_summaries;
-use super::lobby::{AccountAge, PlayerSteamInfo, Tf2PlayMinutes};
+use super::lobby::{AccountAge, PlayerSteamInfo, Tf2PlayMinutes, friendships::KnownFriend};
 use crate::{
     models::{app_settings::AppSettings, steamid::SteamID},
     reputation::Reputation,
 };
 use jiff::Timestamp;
 use serde::Deserialize;
-use std::{collections::HashSet, error::Error};
+use std::{collections::{HashMap, HashSet}, error::Error};
 
 #[derive(Debug, Clone)]
 pub enum SteamApiMsg {
     PlayerSummary(PlayerSteamInfo),
-    FriendsList(SteamID, HashSet<SteamID>),
+    FriendsList(SteamID, HashMap<SteamID, KnownFriend>),
     Tf2Playtime(SteamID, Tf2PlayMinutes),
     SteamBans(SteamID, SteamPlayerBan),
     ProfileComments(SteamID, Vec<SteamProfileComment>),

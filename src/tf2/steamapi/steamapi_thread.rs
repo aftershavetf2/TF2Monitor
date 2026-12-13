@@ -24,7 +24,9 @@ use crate::{
         steamid::SteamID,
     },
     tf2::{
-        lobby::{AccountAge, Lobby, Player, PlayerSteamInfo, Tf2PlayMinutes},
+        lobby::{
+            AccountAge, Lobby, Player, PlayerSteamInfo, Tf2PlayMinutes, friendships::KnownFriend,
+        },
         steamapi::SteamApiMsg,
     },
 };
@@ -59,6 +61,11 @@ pub struct SteamApiThread {
     detail_attempted: HashMap<SteamID, Instant>,
     detail_status: HashMap<SteamID, FetchStatus>,
     comments_pause: Option<(Instant, Duration)>,
+}
+
+struct SavedFriendList {
+    known: HashMap<SteamID, KnownFriend>,
+    removed: Vec<SteamID>,
 }
 
 impl SteamApiThread {
@@ -97,7 +104,7 @@ impl SteamApiThread {
                     target.steam_info = Some(info.clone())
                 }
                 SteamApiMsg::FriendsList(id, value) if *id == target.steamid => {
-                    target.friends = Some(value.clone())
+                    target.set_known_friends(value);
                 }
                 SteamApiMsg::Tf2Playtime(id, value) if *id == target.steamid => {
                     target.tf2_play_minutes = value.clone()
@@ -127,12 +134,7 @@ impl SteamApiThread {
 
     fn persisted<T>(&self, id: SteamID, result: diesel::QueryResult<T>) -> diesel::QueryResult<T> {
         if result.is_ok() {
-            self.profile_dirty.borrow_mut().insert(id);
-            self.bus
-                .lock()
-                .unwrap()
-                .profile_events
-                .broadcast(ProfileEvent::Changed(id));
+            self.profile_changed(id);
         } else {
             self.bus
                 .lock()
@@ -141,6 +143,15 @@ impl SteamApiThread {
                 .broadcast(ProfileEvent::FetchStatus(id, FetchStatus::CacheWriteFailed));
         }
         result
+    }
+
+    fn profile_changed(&self, id: SteamID) {
+        self.profile_dirty.borrow_mut().insert(id);
+        self.bus
+            .lock()
+            .unwrap()
+            .profile_events
+            .broadcast(ProfileEvent::Changed(id));
     }
 
     fn get_latest_lobby(&mut self) {
@@ -374,13 +385,8 @@ impl SteamApiThread {
             }
 
             log::info!("Fetching friends of {}", player.name);
-            if let Some(friends) = self.steam_api.get_friendlist(player.steamid) {
-                self.send_live_friends(player.steamid, &friends);
-                self.save_friends(lobby, player.steamid, &friends);
-            } else {
-                // Finish this lookup in memory without marking the cache as refreshed.
-                self.send_live_friends(player.steamid, &HashSet::new());
-            }
+            let friends = self.steam_api.get_friendlist(player.steamid);
+            self.apply_friendlist_result(lobby, player, friends, Timestamp::now().as_second());
         }
     }
 
@@ -390,7 +396,7 @@ impl SteamApiThread {
             return false;
         };
         let steamid = player.steamid;
-        let Ok(friends) = load_cached_friend_ids(&mut conn, steamid) else {
+        let Ok(friends) = queries::get_known_friends(&mut conn, steamid) else {
             return false;
         };
         let fresh = queries::get_account_by_steam_id(&mut conn, steamid.to_u64() as i64)
@@ -411,56 +417,74 @@ impl SteamApiThread {
         fresh
     }
 
-    fn send_live_friends(&mut self, steamid: SteamID, friends: &HashSet<SteamID>) {
-        // Keep known relationships visible if the live profile no longer lists them.
-        let Ok(mut conn) = self.db.get() else {
-            return;
-        };
-        let Ok(mut display_friends) = load_cached_friend_ids(&mut conn, steamid) else {
-            return;
-        };
-        display_friends.extend(friends.iter().copied());
-        self.send(SteamApiMsg::FriendsList(steamid, display_friends));
-    }
-
-    fn save_friends(&self, lobby: &Lobby, steamid: SteamID, friends: &HashSet<SteamID>) {
-        let Ok(mut conn) = self.db.get() else {
-            return;
-        };
-        let id = steamid.to_u64() as i64;
-        let current_time = Timestamp::now().as_second();
-        for &friend_steamid in friends {
-            let friend_name = lobby
-                .get_player(None, Some(friend_steamid))
-                .filter(|player| !player.name.trim().is_empty())
-                .map(|player| player.name.clone())
-                .unwrap_or_else(|| String::from("Unknown"));
-            let friendship = NewFriendship {
-                steam_id: id,
-                friend_steam_id: friend_steamid.to_u64() as i64,
-                friend_name,
-                friend_date: current_time,
-                unfriend_date: None,
-            };
-            let saved = queries::upsert_friendship(&mut conn, friendship);
-            if let Err(error) = self.persisted(friend_steamid, self.persisted(steamid, saved)) {
-                log::error!(
-                    "Failed to persist friendship {}->{}: {error}",
-                    steamid.to_u64(),
-                    friend_steamid.to_u64(),
-                );
+    fn apply_friendlist_result(
+        &mut self,
+        lobby: &Lobby,
+        player: &Player,
+        result: Option<HashSet<SteamID>>,
+        observed_at: i64,
+    ) {
+        let steamid = player.steamid;
+        if let Some(friends) = result
+            && player
+                .steam_info
+                .as_ref()
+                .is_some_and(|info| info.public_profile)
+        {
+            match self.save_friends(lobby, steamid, &friends, observed_at) {
+                Ok(Some(saved)) => {
+                    for &friend in &friends {
+                        self.profile_changed(friend);
+                    }
+                    for friend in saved.removed {
+                        self.profile_changed(friend);
+                    }
+                    self.send(SteamApiMsg::FriendsList(steamid, saved.known));
+                    return;
+                }
+                Err(error) => {
+                    log::error!("Failed to save friends for {}: {error}", steamid.to_u64());
+                }
+                Ok(None) => {}
             }
         }
 
-        if let Err(error) = self.persisted(
-            steamid,
-            queries::update_account_friends_fetched(&mut conn, id, current_time),
-        ) {
-            log::error!(
-                "Failed to update friends_fetched for {}: {error}",
-                steamid.to_u64()
-            );
+        // An unavailable list must not change the stored friendships or their freshness.
+        if let Ok(mut conn) = self.db.get()
+            && let Ok(friends) = queries::get_known_friends(&mut conn, steamid)
+        {
+            self.send(SteamApiMsg::FriendsList(steamid, friends));
         }
+    }
+
+    fn save_friends(
+        &self,
+        lobby: &Lobby,
+        steamid: SteamID,
+        friends: &HashSet<SteamID>,
+        observed_at: i64,
+    ) -> Result<Option<SavedFriendList>, Box<dyn std::error::Error>> {
+        let mut conn = self.db.get()?;
+        let id = steamid.to_u64() as i64;
+        let result = conn.immediate_transaction(|conn| {
+            // A summary may have been refreshed after the lobby snapshot was taken.
+            if queries::get_account_by_steam_id(conn, id)?.is_some_and(|account| {
+                (account.last_updated > 0 && !account.public_profile)
+                    || account
+                        .friends_fetched
+                        .is_some_and(|last| last > observed_at)
+            }) {
+                return Ok(None);
+            }
+            let removed = reconcile_friendships(conn, lobby, steamid, friends, observed_at)?;
+            queries::update_account_friends_fetched(conn, id, observed_at)?;
+            let known = queries::get_known_friends(conn, steamid)?;
+            Ok(Some(SavedFriendList { known, removed }))
+        });
+        if matches!(result, Ok(None)) {
+            return Ok(None);
+        }
+        Ok(self.persisted(steamid, result)?)
     }
 
     fn fetch_playtimes(
@@ -895,23 +919,37 @@ fn summary_fallback_name(
         ))
 }
 
-fn load_cached_friend_ids(
+fn reconcile_friendships(
     conn: &mut SqliteConnection,
+    lobby: &Lobby,
     steamid: SteamID,
-) -> QueryResult<HashSet<SteamID>> {
+    friends: &HashSet<SteamID>,
+    observed_at: i64,
+) -> QueryResult<Vec<SteamID>> {
     let id = steamid.to_u64() as i64;
-    let friends = queries::get_friendships(conn, id, false)?
-        .into_iter()
-        .map(|friendship| {
-            let friend_id = if friendship.steam_id == id {
-                friendship.friend_steam_id
-            } else {
-                friendship.steam_id
-            };
-            SteamID::from_u64(friend_id as u64)
-        })
-        .collect();
-    Ok(friends)
+    let active = queries::get_friend_ids(conn, steamid, true)?;
+    let removed: Vec<_> = active.difference(friends).copied().collect();
+    for &friend in &removed {
+        queries::record_friendship_removal(conn, id, friend.to_u64() as i64, observed_at)?;
+    }
+    for &friend in friends {
+        let friend_name = lobby
+            .get_player(None, Some(friend))
+            .filter(|player| !player.name.trim().is_empty())
+            .map(|player| player.name.clone())
+            .unwrap_or_else(|| String::from("Unknown"));
+        queries::upsert_friendship(
+            conn,
+            NewFriendship {
+                steam_id: id,
+                friend_steam_id: friend.to_u64() as i64,
+                friend_name,
+                friend_date: observed_at,
+                unfriend_date: None,
+            },
+        )?;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1087,21 +1125,126 @@ mod profile_tests {
 
         assert!(worker.send_cached_friends(&player, expiry));
         assert!(!worker.send_cached_friends(&player, expiry + 1));
-        let empty_friends = HashSet::new();
-        worker.send_live_friends(steamid, &empty_friends);
-        worker.save_friends(&app.shared_lobby.get(), steamid, &empty_friends);
-        assert_eq!(
-            PlayerProfile::load(&mut app.db.get().unwrap(), steamid)
-                .unwrap()
-                .friends,
-            Some(HashSet::from([friend]))
-        );
+        worker.apply_friendlist_result(&app.shared_lobby.get(), &player, None, expiry + 1);
+        let profile = PlayerProfile::load(&mut app.db.get().unwrap(), steamid).unwrap();
+        assert!(profile.friends.unwrap().contains_key(&friend));
         for _ in 0..3 {
             assert!(
                 matches!(messages.try_recv().unwrap(), SteamApiMsg::FriendsList(id, friends)
-                if id == steamid && friends == HashSet::from([friend]))
+                if id == steamid && friends.len() == 1 && friends.contains_key(&friend))
             );
         }
+        let account =
+            queries::get_account_by_steam_id(&mut app.db.get().unwrap(), steamid.to_u64() as i64)
+                .unwrap()
+                .unwrap();
+        assert_eq!(account.friends_fetched, Some(100));
+    }
+
+    #[test]
+    fn complete_public_friendlists_record_removals_and_keep_them_after_readding() {
+        use crate::db::schema::{account, friendship_removal};
+        use diesel::prelude::*;
+
+        let app = test_app();
+        let first = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        let second = SteamID::from_u64(first.to_u64() + 1);
+        let public_player = |steamid| Player {
+            steamid,
+            steam_info: Some(PlayerSteamInfo {
+                steamid,
+                public_profile: true,
+                avatar_thumb: String::new(),
+                avatar_full: String::new(),
+                account_age: None,
+            }),
+            ..Default::default()
+        };
+        let mut lobby = app.shared_lobby.get();
+        lobby.players = vec![public_player(first), public_player(second)];
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        let public = &lobby.players[0];
+        let mut private = public.clone();
+        private.steam_info.as_mut().unwrap().public_profile = false;
+        let first_id = first.to_u64() as i64;
+        let history = || {
+            friendship_removal::table
+                .select(friendship_removal::observed_at)
+                .order(friendship_removal::observed_at)
+                .load::<i64>(&mut app.db.get().unwrap())
+                .unwrap()
+        };
+        let friendships = |active_only| {
+            queries::get_friendships(&mut app.db.get().unwrap(), first_id, active_only).unwrap()
+        };
+
+        worker.apply_friendlist_result(&lobby, public, Some(HashSet::from([second])), 100);
+        worker.apply_friendlist_result(
+            &lobby,
+            &lobby.players[1],
+            Some(HashSet::from([first])),
+            101,
+        );
+        worker.apply_friendlist_result(&lobby, &private, Some(HashSet::new()), 110);
+        worker.apply_friendlist_result(&lobby, public, None, 111);
+        diesel::update(account::table.find(first_id))
+            .set((
+                account::public_profile.eq(false),
+                account::last_updated.eq(112),
+            ))
+            .execute(&mut app.db.get().unwrap())
+            .unwrap();
+        worker.apply_friendlist_result(&lobby, public, Some(HashSet::new()), 113);
+        assert!(history().is_empty());
+        assert_eq!(friendships(true).len(), 2);
+        diesel::update(account::table.find(first_id))
+            .set(account::public_profile.eq(true))
+            .execute(&mut app.db.get().unwrap())
+            .unwrap();
+
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
+        worker.apply_friendlist_result(&lobby, public, Some(HashSet::new()), 120);
+        let SteamApiMsg::FriendsList(id, friends) = messages.try_recv().unwrap() else {
+            panic!("Expected the list of known friends");
+        };
+        assert_eq!(id, first);
+        assert_eq!(friends.len(), 1);
+        assert_eq!(friends[&second].removal_observed_at, Some(120));
+        assert!(messages.try_recv().is_err());
+        let profile = PlayerProfile::load(&mut app.db.get().unwrap(), first).unwrap();
+        assert_eq!(
+            profile.friends.unwrap()[&second].removal_observed_at,
+            Some(120)
+        );
+        let mut displayed_lobby = lobby.clone();
+        displayed_lobby.players[0].set_known_friends(&friends);
+        let graph = crate::tf2::lobby::friendships::Friendships::from_lobby(&displayed_lobby);
+        assert!(graph.are_friends(first, second));
+        assert!(graph.are_friends(second, first));
+        assert!(friendships(true).is_empty());
+        assert_eq!(
+            friendships(false)
+                .iter()
+                .map(|row| row.unfriend_date)
+                .collect::<Vec<_>>(),
+            [Some(120), Some(120)]
+        );
+        worker.apply_friendlist_result(&lobby, public, Some(HashSet::new()), 121);
+        assert_eq!(history(), [120]);
+
+        worker.apply_friendlist_result(&lobby, public, Some(HashSet::from([second])), 130);
+        let profile = PlayerProfile::load(&mut app.db.get().unwrap(), first).unwrap();
+        assert_eq!(profile.friends.unwrap()[&second].removal_observed_at, None);
+        assert_eq!(
+            friendships(true)
+                .iter()
+                .map(|row| row.friend_date)
+                .collect::<Vec<_>>(),
+            [100, 101]
+        );
+        assert_eq!(history(), [120]);
+        worker.apply_friendlist_result(&lobby, public, Some(HashSet::new()), 140);
+        assert_eq!(history(), [120, 140]);
     }
 
     #[test]

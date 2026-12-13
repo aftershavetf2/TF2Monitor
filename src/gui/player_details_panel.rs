@@ -89,6 +89,9 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
     ui.add_space(8.0);
 
     add_profile_summary(player, ui, status);
+    if let Some(friends) = &profile.friends {
+        super::friend_list::show(ui, steamid, friends);
+    }
 
     ui.label("");
 
@@ -210,9 +213,7 @@ fn add_profile_summary(player: &Player, ui: &mut Ui, status: Option<&FetchStatus
                 add_playtime(ui, player);
             }
 
-            if let Some(friends) = &player.friends {
-                ui.label(format!("{} friends", friends.len()));
-            } else {
+            if player.friends.is_none() {
                 ui.label(format!("Friends: {missing}"));
             }
 

@@ -514,7 +514,7 @@ fn show_scene(
         .scroll_zooms(true)
         .zoom_range(0.05..=2.0)
         .show(ui, &mut view, |ui| {
-            paint_connections(ui, state);
+            paint_connections(ui, state, players);
             for (index, player) in players.iter().enumerate() {
                 let node = &mut state.nodes[index];
                 let rect = Rect::from_center_size(node.position, state.card_size);
@@ -550,9 +550,11 @@ fn show_scene(
     interaction
 }
 
-fn paint_connections(ui: &Ui, state: &OverviewState) {
+fn paint_connections(ui: &Ui, state: &OverviewState, players: &[&Player]) {
     let painter = ui.painter();
     let edge_stroke = Stroke::new(1.5_f32, theme::TEXT.gamma_multiply(0.65));
+    let pointer = connection_hover_pointer(ui, state);
+    let mut hovered: Option<(f32, SteamID, SteamID, i64)> = None;
     for &(a, b) in &state.edges {
         let start = card_edge(
             state.nodes[a].position,
@@ -565,13 +567,82 @@ fn paint_connections(ui: &Ui, state: &OverviewState) {
             state.card_size,
         );
         let delta = end - start;
-        if delta.dot(state.nodes[b].position - state.nodes[a].position) > 0.0 {
+        if delta.dot(state.nodes[b].position - state.nodes[a].position) <= 0.0 {
+            continue;
+        }
+        let a = players[a];
+        let b = players[b];
+        if let Some(at) = a
+            .former_friends
+            .get(&b.steamid)
+            .or_else(|| b.former_friends.get(&a.steamid))
+        {
+            paint_former_friendship(painter, start, end, edge_stroke);
+            if let Some((pos, radius)) = pointer
+                && let distance = distance_to_connection(pos, start, end)
+                && distance <= radius
+                && hovered.is_none_or(|(best, ..)| distance < best)
+            {
+                hovered = Some((distance, a.steamid, b.steamid, *at));
+            }
+        } else {
             // Steam friendship is mutual: show arrowheads at both ends.
             painter.line_segment([start, end], edge_stroke);
             arrowhead(painter, start, -delta.normalized(), edge_stroke);
             arrowhead(painter, end, delta.normalized(), edge_stroke);
         }
     }
+    if let Some((_, first, second, observed_at)) = hovered {
+        egui::Tooltip::always_open(
+            ui.ctx().clone(),
+            ui.layer_id(),
+            ui.scope_id().with((first, second)),
+            egui::PopupAnchor::Pointer,
+        )
+        .gap(12.0)
+        .show(|ui| ui.label(super::friend_list::removed_tooltip(observed_at)));
+    }
+}
+
+fn connection_hover_pointer(ui: &Ui, state: &OverviewState) -> Option<(Pos2, f32)> {
+    if !ui.rect_contains_pointer(ui.clip_rect()) || ui.input(|input| input.pointer.any_down()) {
+        return None;
+    }
+    let from_global = ui
+        .ctx()
+        .layer_transform_from_global(ui.layer_id())
+        .unwrap_or_default();
+    let pos = from_global * ui.ctx().pointer_hover_pos()?;
+    let over_card = state
+        .nodes
+        .iter()
+        .any(|node| Rect::from_center_size(node.position, state.card_size).contains(pos));
+    (!over_card).then_some((pos, 6.0 * from_global.scaling))
+}
+
+fn paint_former_friendship(painter: &egui::Painter, start: Pos2, end: Pos2, stroke: Stroke) {
+    if !painter
+        .clip_rect()
+        .expand(stroke.width)
+        .intersects(Rect::from_two_pos(start, end))
+    {
+        return;
+    }
+    let delta = end - start;
+    let length = delta.length();
+    let dash_length = (length / 3.0).min(9.0).max(length / 256.0);
+    painter.extend(egui::Shape::dashed_line(
+        &[start, end],
+        stroke,
+        dash_length,
+        dash_length * 0.65,
+    ));
+}
+
+fn distance_to_connection(pos: Pos2, start: Pos2, end: Pos2) -> f32 {
+    let delta = end - start;
+    let along = ((pos - start).dot(delta) / delta.length_sq()).clamp(0.0, 1.0);
+    pos.distance(start + delta * along)
 }
 
 fn paint_player_card(
@@ -1260,6 +1331,70 @@ mod tests {
             );
             assert!(forces.iter().all(|force| force.is_finite()));
         }
+    }
+
+    #[test]
+    fn former_friendship_is_dashed_and_exposes_the_detection_time() {
+        let players: Vec<_> = (1..=4)
+            .map(|id| Player {
+                steamid: SteamID::from_u64(id),
+                former_friends: (id == 3)
+                    .then(|| (SteamID::from_u64(4), 1_700_000_000))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        let players: Vec<_> = players.iter().collect();
+        let state = positioned_graph(
+            &[
+                egui::pos2(150.0, 100.0),
+                egui::pos2(650.0, 100.0),
+                egui::pos2(150.0, 300.0),
+                egui::pos2(650.0, 300.0),
+            ],
+            vec![(0, 1), (2, 3)],
+        );
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            super::super::tests::run_ui(&ctx, input, |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    paint_connections(ui, &state, &players);
+                });
+            })
+        };
+        let output = frame(vec![]);
+        let spans = |y| {
+            output
+                .shapes
+                .iter()
+                .filter_map(move |shape| match shape.shape {
+                    egui::Shape::LineSegment { points: [a, b], .. } if a.y == y && b.y == y => {
+                        Some((b.x - a.x).abs())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(100.0), [210.0]);
+        let dashes = spans(300.0);
+        assert!(dashes.len() > 1);
+        assert!(dashes.iter().sum::<f32>() < 210.0);
+
+        frame(vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        let tooltip = super::super::friend_list::removed_tooltip(1_700_000_000);
+        assert!(frame(vec![]).shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == tooltip)
+        }));
     }
 
     #[test]

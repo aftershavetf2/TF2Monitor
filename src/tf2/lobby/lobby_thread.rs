@@ -1,5 +1,6 @@
 use super::LobbyKill;
 use super::chat_translation::ChatTranslation;
+use super::friendships::KnownFriend;
 use super::report::LobbyReport;
 use super::shared_lobby::SharedLobby;
 use super::{LobbyChat, Player, PlayerKill, PlayerSteamInfo};
@@ -274,9 +275,7 @@ impl LobbyThread {
         while let Ok(msg) = self.steamapi_bus_rx.try_recv() {
             match msg {
                 SteamApiMsg::FriendsList(steamid, friends) => {
-                    self.shared_lobby.update_player(steamid, |player| {
-                        player.friends = Some(friends);
-                    });
+                    self.apply_friend_list(steamid, &friends);
                 }
                 SteamApiMsg::PlayerSummary(player_steam_info) => {
                     self.apply_player_summary(player_steam_info);
@@ -306,6 +305,25 @@ impl LobbyThread {
                 }
             }
         }
+    }
+
+    fn apply_friend_list(&self, steamid: SteamID, friends: &HashMap<SteamID, KnownFriend>) {
+        let mut lobby = self.shared_lobby.get();
+        let Some(player) = lobby.get_player_mut(None, Some(steamid)) else {
+            return;
+        };
+        player.set_known_friends(friends);
+        for peer in &mut lobby.players {
+            let Some(friendship) = friends.get(&peer.steamid) else {
+                continue;
+            };
+            if let Some(at) = friendship.removal_observed_at {
+                peer.former_friends.insert(steamid, at);
+            } else {
+                peer.former_friends.remove(&steamid);
+            }
+        }
+        self.shared_lobby.set(lobby);
     }
 
     fn apply_player_summary(&self, summary: PlayerSteamInfo) {
@@ -647,6 +665,50 @@ impl LobbyThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn friend_list_status_updates_both_ends_of_a_lobby_connection() {
+        let app = crate::models::player_profile::test_app();
+        let mut worker = LobbyThread::new(&app.app_settings, &app.bus, &app.db);
+        let first = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        let second = SteamID::from_u64(first.to_u64() + 1);
+        let mut lobby = app.shared_lobby.get();
+        lobby.players = [first, second]
+            .into_iter()
+            .map(|steamid| Player {
+                steamid,
+                ..Default::default()
+            })
+            .collect();
+        app.shared_lobby.set(lobby);
+
+        for observed_at in [Some(120), None] {
+            app.bus
+                .lock()
+                .unwrap()
+                .steamapi_bus
+                .broadcast(SteamApiMsg::FriendsList(
+                    first,
+                    HashMap::from([(
+                        second,
+                        KnownFriend {
+                            name: None,
+                            removal_observed_at: observed_at,
+                        },
+                    )]),
+                ));
+            worker.process_steamapi_bus();
+            let lobby = app.shared_lobby.get();
+            assert_eq!(
+                lobby.players[0].former_friends.get(&second).copied(),
+                observed_at
+            );
+            assert_eq!(
+                lobby.players[1].former_friends.get(&first).copied(),
+                observed_at
+            );
+        }
+    }
 
     #[test]
     fn saves_complete_reports_on_map_change_disconnect_and_shutdown() {

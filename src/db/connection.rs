@@ -247,6 +247,17 @@ fn create_tables(conn: &mut SqliteConnection) -> QueryResult<()> {
             PRIMARY KEY (steam_id, friend_steam_id)
          );
 
+         CREATE TABLE IF NOT EXISTS friendship_removal (
+            steam_id INTEGER NOT NULL,
+            friend_steam_id INTEGER NOT NULL,
+            observed_at INTEGER NOT NULL,
+            PRIMARY KEY (steam_id, friend_steam_id, observed_at)
+         );
+
+         INSERT OR IGNORE INTO friendship_removal (steam_id, friend_steam_id, observed_at)
+         SELECT min(steam_id, friend_steam_id), max(steam_id, friend_steam_id), unfriend_date
+         FROM friendship WHERE unfriend_date IS NOT NULL;
+
          CREATE TABLE IF NOT EXISTS comments (
             id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
             steam_id INTEGER NOT NULL,

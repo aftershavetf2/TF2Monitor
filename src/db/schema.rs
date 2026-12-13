@@ -41,6 +41,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    friendship_removal (steam_id, friend_steam_id, observed_at) {
+        steam_id -> BigInt,
+        friend_steam_id -> BigInt,
+        observed_at -> BigInt,
+    }
+}
+
+diesel::table! {
     manually_added_players (steam_id) {
         steam_id -> BigInt,
     }

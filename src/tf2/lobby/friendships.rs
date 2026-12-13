@@ -2,6 +2,12 @@ use super::Lobby;
 use crate::models::steamid::SteamID;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Debug)]
+pub struct KnownFriend {
+    pub name: Option<String>,
+    pub removal_observed_at: Option<i64>,
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Friendships {
     friendships: HashMap<SteamID, HashSet<SteamID>>,
