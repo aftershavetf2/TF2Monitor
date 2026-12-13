@@ -269,9 +269,13 @@ impl OverviewState {
     }
 
     fn add_avoidance_forces(&self, forces: &mut [Vec2]) {
-        let edge_count = self.edges.len();
+        self.add_card_obstruction_forces(forces);
+        self.add_edge_crossing_forces(forces);
+    }
+
+    fn add_card_obstruction_forces(&self, forces: &mut [Vec2]) {
         let node_count = self.nodes.len();
-        let card_checks = edge_count * node_count;
+        let card_checks = self.edges.len() * node_count;
         for offset in 0..card_checks.min(AVOIDANCE_BUDGET) {
             let candidate = (self.avoidance_cursor.wrapping_add(offset)) % card_checks;
             let (a, b) = self.edges[candidate / node_count];
@@ -301,7 +305,10 @@ impl OverviewState {
             forces[a] -= force * (1.0 - t);
             forces[b] -= force * t;
         }
+    }
 
+    fn add_edge_crossing_forces(&self, forces: &mut [Vec2]) {
+        let edge_count = self.edges.len();
         let pair_checks = edge_count * edge_count;
         for offset in 0..pair_checks.min(AVOIDANCE_BUDGET) {
             let candidate = (self.avoidance_cursor.wrapping_add(offset)) % pair_checks;
