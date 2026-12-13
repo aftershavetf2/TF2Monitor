@@ -16,7 +16,9 @@ The following larger parts are in TF2Monitor:
 
 - **RCON**: Sends `g15_dumpplayer` to TF2 periodically. Also listens to votekick messages and sends those to TF2.
 
-- **TF2BD**: Listens to Lobby data and enriches it with the usual TF2BD markings such as Cheater, Toxic etc. Reads and writes markings in `appdata.sqlite`, with `playerlist.json` maintained as an export. Existing file markings are imported once.
+- **Player Markings**: A background worker saves user flags and notes in `player-markings.json` and shares the current snapshot with the UI and TF2BD.
+
+- **TF2BD**: Reads the player markings snapshot and publishes flags for players in the lobby.
 
 - **Ban data**: Downloads manifest and verified community snapshots from a fixed `tf2-ban-data` GitHub release, at most once per 24 hours automatically. Stores snapshots and update state in `data/ban-data/bans.sqlite`; the Tools menu can request a manual check.
 
@@ -88,24 +90,40 @@ sequenceDiagram
 
 ## Player profiles and match sessions
 
-Player Details resolves persistent profiles by SteamID from `appdata.sqlite`, independently of lobby membership. `PlayerProfile` holds account details, flags, friends, playtime, Steam bans, and cached comments. Notes are stored separately by SteamID. The UI caches profiles and invalidates only the affected profile when a background database write publishes `ProfileEvent::Changed`.
+Player Details resolves persistent profiles by SteamID, independently of lobby membership. It loads account details, friends, playtime, Steam bans, and cached comments from `appdata.sqlite` and reads user flags and notes from the player markings snapshot. The UI caches database profiles and invalidates the affected profile when a background database write publishes `ProfileEvent::Changed`.
 
 Selected players and open detail windows register profile interests with `AppBus`. SteamAPI prioritizes these players and can fetch an offline profile without inserting it into the real lobby. Missing values remain distinct from confirmed empty results. Local reputation lookups also include open profiles and publish updates after ban imports.
 
 Match information stays in the lobby. A monotonically increasing session ID separates server sessions, including changes on the same day. The UI retains only match statistics for players who leave the current session; switching sessions clears those snapshots while preserving database profiles. Kick controls require current membership and recheck session and server player ID before sending a command.
 
-## Enrich Lobby data with Cheater etc markings
+## Player markings
 
-The database is authoritative for player markings. TF2BD caches committed database state for lobby updates and exports all marked players to `playerlist.json` on startup and after edits. Initial import merges legacy file markings once; the migration marker and file metadata are stored in SQLite. Removing a marking deletes all source copies. Export failures are retried without rolling back database changes.
+`player-markings.json`, stored alongside `settings.json`, is the source of truth
+for user-created flags and notes. When the file is missing, TF2Monitor migrates
+legacy flags and notes from `appdata.sqlite` and includes `playerlist.json` if
+that list was never imported into SQLite.
+
+Use **File → Export Player Markings** to create a complete JSON backup with
+personal notes. **File → Import Player Markings** merges flags and keeps existing
+notes on conflicts by default. Select **Replace All Existing Markings and Notes**
+to replace the entire collection.
+
+The markings worker updates `playerlist.tf2bd.json` after edits and imports for
+use with TF2BD. The export includes players with TF2BD-compatible flags and puts
+their notes in the `proof` field. The next edit or import retries a failed TF2BD
+export. Saved markings stay available throughout.
 
 ```mermaid
 sequenceDiagram
     participant Lobby
     participant TF2BD
+    participant PlayerMarkings as Player Markings
 
     loop Periodically
         Lobby->>TF2BD: Lobby data
-        TF2BD->>Lobby: Player markings(Cheater etc)
+        TF2BD->>PlayerMarkings: Read flags for lobby players
+        PlayerMarkings-->>TF2BD: Saved flags
+        TF2BD->>Lobby: Player markings
     end
 ```
 
@@ -113,7 +131,7 @@ sequenceDiagram
 
 The legacy SourceBans flow has been removed. On startup, before the connection pool
 is created, a migration removes the old cache tables and account timestamp, then
-compacts the database once. Steam bans and player flags remain in the main database.
+compacts the database once. Steam bans remain in the main database.
 
 `src/ban_data/models.rs` defines and validates the versioned manifest and export records.
 `storage.rs` owns the separate SQLite schema, indexed SteamID lookups, transactional
