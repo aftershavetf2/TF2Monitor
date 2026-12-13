@@ -316,60 +316,33 @@ fn add_player_community_links(player: &Player, ui: &mut Ui) {
 
 fn add_player_kick_buttons(app_win: &AppWin, player: &Player, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
-        ui.scope(|ui| {
-            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = hex_to_rgb(0x89161D);
-            ui.style_mut().visuals.widgets.hovered.weak_bg_fill = hex_to_rgb(0x631016);
-
-            if ui.button("Kick for Cheating").clicked() {
-                log::info!("Voting to kick player '{}' for cheating", player.name);
-                let cmd = format!("callvote kick \"{} cheating\"", player.id);
-                let current = app_win.shared_lobby.get();
-                if current.session_id == app_win.lobby.session_id
-                    && current
-                        .get_player(None, Some(player.steamid))
-                        .is_some_and(|p| p.id == player.id)
-                {
-                    app_win.bus.lock().unwrap().send_rcon_cmd(cmd.as_str());
+        for (label, reason, description) in [
+            ("Kick for Cheating", "cheating", "cheating"),
+            ("Kick for Idle", "idle", "idling"),
+            ("Kick for Scamming", "scamming", "scamming"),
+        ] {
+            ui.scope(|ui| {
+                ui.style_mut().visuals.widgets.inactive.weak_bg_fill = hex_to_rgb(0x89161D);
+                ui.style_mut().visuals.widgets.hovered.weak_bg_fill = hex_to_rgb(0x631016);
+                if ui.button(label).clicked() {
+                    log::info!("Voting to kick player '{}' for {description}", player.name);
+                    send_kick_vote(app_win, player, reason);
                 }
-            }
-        });
-
-        ui.scope(|ui| {
-            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = hex_to_rgb(0x89161D);
-            ui.style_mut().visuals.widgets.hovered.weak_bg_fill = hex_to_rgb(0x631016);
-
-            if ui.button("Kick for Idle").clicked() {
-                log::info!("Voting to kick player '{}' for idling", player.name);
-                let cmd = format!("callvote kick \"{} idle\"", player.id);
-                let current = app_win.shared_lobby.get();
-                if current.session_id == app_win.lobby.session_id
-                    && current
-                        .get_player(None, Some(player.steamid))
-                        .is_some_and(|p| p.id == player.id)
-                {
-                    app_win.bus.lock().unwrap().send_rcon_cmd(cmd.as_str());
-                }
-            }
-        });
-
-        ui.scope(|ui| {
-            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = hex_to_rgb(0x89161D);
-            ui.style_mut().visuals.widgets.hovered.weak_bg_fill = hex_to_rgb(0x631016);
-
-            if ui.button("Kick for Scamming").clicked() {
-                log::info!("Voting to kick player '{}' for scamming", player.name);
-                let cmd = format!("callvote kick \"{} scamming\"", player.id);
-                let current = app_win.shared_lobby.get();
-                if current.session_id == app_win.lobby.session_id
-                    && current
-                        .get_player(None, Some(player.steamid))
-                        .is_some_and(|p| p.id == player.id)
-                {
-                    app_win.bus.lock().unwrap().send_rcon_cmd(cmd.as_str());
-                }
-            }
-        });
+            });
+        }
     });
+}
+
+fn send_kick_vote(app_win: &AppWin, player: &Player, reason: &str) {
+    let current = app_win.shared_lobby.get();
+    if current.session_id == app_win.lobby.session_id
+        && current
+            .get_player(None, Some(player.steamid))
+            .is_some_and(|current_player| current_player.id == player.id)
+    {
+        let cmd = format!("callvote kick \"{} {reason}\"", player.id);
+        app_win.bus.lock().unwrap().send_rcon_cmd(&cmd);
+    }
 }
 
 fn add_player_sourcebans(player: &Player, ui: &mut Ui) {

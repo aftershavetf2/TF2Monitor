@@ -43,6 +43,70 @@ fn commands(output: &egui::FullOutput) -> &[ViewportCommand] {
 }
 
 #[test]
+fn kick_buttons_send_votes_only_for_the_current_player() {
+    use crate::{
+        models::{
+            player_profile::test_app,
+            steamid::{MIN_STEAMID64, SteamID},
+        },
+        tf2::lobby::Player,
+    };
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = test_app();
+    let steamid = SteamID::from_u64(MIN_STEAMID64 + 1);
+    let mut lobby = app.shared_lobby.get();
+    lobby.players.push(Player {
+        steamid,
+        id: 7,
+        name: "Player".into(),
+        ..Default::default()
+    });
+    app.shared_lobby.set(lobby.clone());
+    app.get_latest_lobby();
+    let mut commands = app.bus.lock().unwrap().rcon_bus.add_rx();
+
+    let frame = |events| {
+        run_ui(&ctx, input(events, 1.0, false, false), |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                super::player_details_panel::add_player_details_for_steamid(&app, ui, steamid);
+            });
+        })
+    };
+    let click = |label| {
+        let pos = text_shapes(&frame(vec![]))
+            .find(|text| text.galley.text() == label)
+            .map(|text| text.pos + text.galley.size() / 2.0)
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        frame(pointer(pos, true));
+        frame(pointer(pos, false));
+    };
+    for (label, reason) in [
+        ("Kick for Cheating", "cheating"),
+        ("Kick for Idle", "idle"),
+        ("Kick for Scamming", "scamming"),
+    ] {
+        click(label);
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            format!("callvote kick \"7 {reason}\"")
+        );
+    }
+
+    lobby.players[0].id = 12;
+    app.shared_lobby.set(lobby.clone());
+    click("Kick for Cheating");
+    assert!(commands.try_recv().is_err());
+
+    lobby.players[0].id = 7;
+    lobby.session_id += 1;
+    app.shared_lobby.set(lobby);
+    click("Kick for Cheating");
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn translate_chat_submenu_aligns_the_toggle_modes_and_models() {
     let ctx = egui::Context::default();
     theme::install(&ctx);
