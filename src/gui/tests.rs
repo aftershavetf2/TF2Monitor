@@ -182,6 +182,18 @@ fn clicking_an_uncached_friend_opens_and_requests_their_player_details() {
         let output = frame(&mut app, vec![]);
         let header = text_position(&output, "Friends (1)");
         assert!(header.y < text_position(&output, "Profile Comments").y);
+        let [friends_font, comments_font] = ["Friends (1)", "Profile Comments"].map(|label| {
+            text_shapes(&output)
+                .find(|text| text.galley.text() == label)
+                .unwrap()
+                .galley
+                .job
+                .sections[0]
+                .format
+                .font_id
+                .clone()
+        });
+        assert_eq!(friends_font, comments_font);
         frame(&mut app, pointer(header, true));
         frame(&mut app, pointer(header, false));
         let row = text_position(&frame(&mut app, vec![]), "Uncached friend");

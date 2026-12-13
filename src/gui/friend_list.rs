@@ -13,27 +13,29 @@ pub(super) fn show(
         return None;
     }
 
-    egui::CollapsingHeader::new(format!("Friends ({})", friends.len()))
-        .id_salt(("friend_list", steamid))
-        .show(ui, |ui| {
-            let mut rows: Vec<_> = friends.iter().collect();
-            rows.sort_by(|(a_id, a), (b_id, b)| {
-                a.name
-                    .is_none()
-                    .cmp(&b.name.is_none())
-                    .then(a.name.cmp(&b.name))
-                    .then(a_id.to_u64().cmp(&b_id.to_u64()))
-            });
-            let mut selected = None;
-            for (&id, friend) in rows {
-                if show_friend(ui, id, friend) {
-                    selected = Some(id);
-                }
+    egui::CollapsingHeader::new(
+        egui::RichText::new(format!("Friends ({})", friends.len())).heading(),
+    )
+    .id_salt(("friend_list", steamid))
+    .show(ui, |ui| {
+        let mut rows: Vec<_> = friends.iter().collect();
+        rows.sort_by(|(a_id, a), (b_id, b)| {
+            a.name
+                .is_none()
+                .cmp(&b.name.is_none())
+                .then(a.name.cmp(&b.name))
+                .then(a_id.to_u64().cmp(&b_id.to_u64()))
+        });
+        let mut selected = None;
+        for (&id, friend) in rows {
+            if show_friend(ui, id, friend) {
+                selected = Some(id);
             }
-            selected
-        })
-        .body_returned
-        .flatten()
+        }
+        selected
+    })
+    .body_returned
+    .flatten()
 }
 
 fn show_friend(ui: &mut Ui, steamid: SteamID, friend: &KnownFriend) -> bool {
