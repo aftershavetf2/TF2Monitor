@@ -1,6 +1,8 @@
 use crate::{
+    appbus::AppBus,
     ban_data::{self, models::ExportBan, storage},
-    models::steamid::SteamID,
+    models::{player_profile::ProfileEvent, steamid::SteamID},
+    tf2::{lobby::Player, steamapi::SteamApiMsg},
     utils::utc_today,
 };
 use diesel::{Connection, SqliteConnection};
@@ -91,7 +93,7 @@ fn lookup(conn: &mut SqliteConnection, steamid: SteamID) -> ban_data::Result<Opt
 
 /// Local lookups run independently of network checks and imports.
 pub fn start(
-    bus: &Arc<Mutex<crate::appbus::AppBus>>,
+    bus: &Arc<Mutex<AppBus>>,
     path: PathBuf,
     control: ban_data::Control,
 ) -> ban_data::Result<()> {
@@ -109,50 +111,102 @@ pub fn start(
                     sent.clear();
                     generation = current;
                 }
-                let players = lobby.get().players;
-                let requested = bus.lock().unwrap().profile_requests.clone();
-                let present: HashSet<_> = players
-                    .iter()
-                    .map(|player| player.steamid)
-                    .chain(requested)
-                    .collect();
-                sent.retain(|steamid| present.contains(steamid));
-                for steamid in present {
-                    if sent.contains(&steamid)
-                        && players
-                            .iter()
-                            .find(|p| p.steamid == steamid)
-                            .is_none_or(|p| p.reputation.is_some())
-                    {
-                        continue;
-                    }
-                    match lookup(&mut conn, steamid) {
-                        Ok(Some(reputation)) => {
-                            let mut bus = bus.lock().unwrap();
-                            bus.profile_events.broadcast(
-                                crate::models::player_profile::ProfileEvent::Reputation(
-                                    reputation.clone(),
-                                ),
-                            );
-                            bus.steamapi_bus.broadcast(
-                                crate::tf2::steamapi::SteamApiMsg::Reputation(reputation),
-                            );
-                            sent.insert(steamid);
-                        }
-                        Ok(None) => {}
-                        Err(error) => log::warn!("Local ban lookup failed: {error}"),
-                    }
-                }
+                refresh_reputations(&bus, &mut conn, &lobby.get().players, &mut sent);
                 std::thread::sleep(Duration::from_millis(500));
             }
         })?;
     Ok(())
 }
 
+fn refresh_reputations(
+    bus: &Mutex<AppBus>,
+    conn: &mut SqliteConnection,
+    players: &[Player],
+    sent: &mut HashSet<SteamID>,
+) {
+    let requested = bus.lock().unwrap().profile_requests.clone();
+    let present: HashSet<_> = players
+        .iter()
+        .map(|player| player.steamid)
+        .chain(requested)
+        .collect();
+    sent.retain(|steamid| present.contains(steamid));
+    for steamid in present {
+        if sent.contains(&steamid)
+            && players
+                .iter()
+                .find(|player| player.steamid == steamid)
+                .is_none_or(|player| player.reputation.is_some())
+        {
+            continue;
+        }
+        match lookup(conn, steamid) {
+            Ok(Some(reputation)) => {
+                let mut bus = bus.lock().unwrap();
+                bus.profile_events
+                    .broadcast(ProfileEvent::Reputation(reputation.clone()));
+                bus.steamapi_bus
+                    .broadcast(SteamApiMsg::Reputation(reputation));
+                sent.insert(steamid);
+            }
+            Ok(None) => {}
+            Err(error) => log::warn!("Local ban lookup failed: {error}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ban_data::tests::{ban, community};
+
+    #[test]
+    fn refresh_resends_reputation_when_a_requested_player_joins() {
+        let mut conn = storage::open(std::path::Path::new(":memory:")).unwrap();
+        let record = ban();
+        let steamid = SteamID::from_u64(record.steam_id().unwrap() as u64);
+        storage::expect_communities(&mut conn, &[community()]).unwrap();
+        storage::import(&mut conn, &community(), &[record]).unwrap();
+
+        let mut bus = AppBus::default();
+        bus.profile_requests.insert(steamid);
+        let mut profiles = bus.profile_events.add_rx();
+        let mut lobby_updates = bus.steamapi_bus.add_rx();
+        let bus = Mutex::new(bus);
+        let mut sent = HashSet::new();
+        let mut players = Vec::new();
+
+        refresh_reputations(&bus, &mut conn, &players, &mut sent);
+        assert!(matches!(
+            profiles.try_recv().unwrap(),
+            ProfileEvent::Reputation(reputation) if reputation.steamid == steamid
+        ));
+        assert!(matches!(
+            lobby_updates.try_recv().unwrap(),
+            SteamApiMsg::Reputation(reputation) if reputation.steamid == steamid
+        ));
+        refresh_reputations(&bus, &mut conn, &players, &mut sent);
+        assert!(profiles.try_recv().is_err());
+        assert!(lobby_updates.try_recv().is_err());
+
+        players.push(Player {
+            steamid,
+            ..Default::default()
+        });
+        refresh_reputations(&bus, &mut conn, &players, &mut sent);
+        assert!(matches!(
+            profiles.try_recv().unwrap(),
+            ProfileEvent::Reputation(reputation) if reputation.steamid == steamid
+        ));
+        let SteamApiMsg::Reputation(reputation) = lobby_updates.try_recv().unwrap() else {
+            panic!("Expected reputation for the player who joined");
+        };
+        assert_eq!(reputation.steamid, steamid);
+        players[0].reputation = Some(reputation);
+        refresh_reputations(&bus, &mut conn, &players, &mut sent);
+        assert!(profiles.try_recv().is_err());
+        assert!(lobby_updates.try_recv().is_err());
+    }
 
     #[test]
     fn warning_keywords_match_any_ban_reason_case_insensitively_including_history() {
