@@ -460,186 +460,102 @@ impl SteamApiThread {
         let current_time = Timestamp::now().as_second();
 
         for player in players {
-            let steamid = player.steamid;
-
-            // Check database
-            if let Ok(mut conn) = self.db.get() {
-                // Get playtime from database first
-                if let Ok(Some(playtime_record)) =
-                    queries::get_playtime(&mut conn, steamid.to_u64() as i64, Game::Tf2)
-                {
-                    let playtime = match playtime_record.play_minutes {
-                        Some(minutes) => {
-                            log::info!(
-                                "Found playtime in database for {} ({}): {} minutes",
-                                player.name,
-                                steamid.to_u64(),
-                                minutes
-                            );
-                            Tf2PlayMinutes::PlayMinutes(minutes as u32)
-                        }
-                        None => {
-                            log::info!(
-                                "Found Unknown playtime in database for {} ({})",
-                                player.name,
-                                steamid.to_u64()
-                            );
-                            Tf2PlayMinutes::Unknown
-                        }
-                    };
-
-                    // Check if we need to refresh by looking at the account's playtimes_fetched timestamp
-                    let should_refresh = if let Ok(Some(account)) =
-                        queries::get_account_by_steam_id(&mut conn, steamid.to_u64() as i64)
-                    {
-                        // Only refresh if timestamp exists AND is outdated
-
-                        account
-                            .playtimes_fetched
-                            .map(|ts| {
-                                let age = current_time - ts;
-                                let is_outdated = age > DB_CACHE_TTL_PLAYTIME_SECONDS;
-                                log::info!(
-                                    "Playtime timestamp for {}: age={}s, outdated={}",
-                                    player.name,
-                                    age,
-                                    is_outdated
-                                );
-                                is_outdated
-                            })
-                            .unwrap_or_else(|| {
-                                log::info!(
-                                    "Playtime timestamp for {} is None, not refreshing",
-                                    player.name
-                                );
-                                false
-                            })
-                    } else {
-                        log::info!("No account record for {}, not refreshing", player.name);
-                        false
-                    };
-
-                    if should_refresh {
-                        // Send cached data first so UI has something to show
-                        log::info!(
-                            "Sending outdated cached playtime for {}, will refresh",
-                            player.name
-                        );
-                        self.send(SteamApiMsg::Tf2Playtime(steamid, playtime));
-                        // Continue to fetch fresh data below
-                    } else {
-                        // Data is fresh or no timestamp, use cached data
-                        log::info!("Using cached playtime from database for {}", player.name);
-                        self.send(SteamApiMsg::Tf2Playtime(steamid, playtime));
-                        continue;
-                    }
-                } else {
-                    log::info!(
-                        "No playtime found in database for {}, will fetch from API",
-                        player.name
-                    );
-                }
+            if self.send_cached_playtime(player, current_time) {
+                continue;
             }
 
-            // Not in cache or outdated, fetch from Steam API
+            let steamid = player.steamid;
             log::info!("Fetching playtime for {}", player.name);
             let playtime = self.steam_api.get_tf2_play_minutes(steamid);
             self.send(SteamApiMsg::Tf2Playtime(steamid, playtime.clone()));
+            self.save_playtime(steamid, playtime);
+        }
+    }
 
-            // Persist to database
-            // Save both PlayMinutes and Unknown to avoid re-fetching every time
-            match &playtime {
-                Tf2PlayMinutes::PlayMinutes(minutes) => {
-                    if let Ok(mut conn) = self.db.get() {
-                        let current_time = Timestamp::now().as_second();
-
-                        let new_playtime = NewPlaytime {
-                            steam_id: steamid.to_u64() as i64,
-                            game: Game::Tf2,
-                            play_minutes: Some(*minutes as i64),
-                            last_updated: current_time,
-                        };
-
-                        if let Err(e) = self
-                            .persisted(steamid, queries::upsert_playtime(&mut conn, new_playtime))
-                        {
-                            log::error!(
-                                "Failed to persist playtime for {}: {}",
-                                steamid.to_u64(),
-                                e
-                            );
-                        }
-
-                        // Update playtimes_fetched timestamp
-                        if let Err(e) = self.persisted(
-                            steamid,
-                            queries::update_account_playtimes_fetched(
-                                &mut conn,
-                                steamid.to_u64() as i64,
-                                current_time,
-                            ),
-                        ) {
-                            log::error!(
-                                "Failed to update playtimes_fetched for {}: {}",
-                                steamid.to_u64(),
-                                e
-                            );
-                        } else {
-                            log::info!(
-                                "Updated playtimes_fetched timestamp for {}",
-                                steamid.to_u64()
-                            );
-                        }
-                    }
-                }
-                Tf2PlayMinutes::Unknown => {
-                    // For Unknown playtime, store NULL to avoid re-fetching
-                    if let Ok(mut conn) = self.db.get() {
-                        let current_time = Timestamp::now().as_second();
-
-                        let new_playtime = NewPlaytime {
-                            steam_id: steamid.to_u64() as i64,
-                            game: Game::Tf2,
-                            play_minutes: None,
-                            last_updated: current_time,
-                        };
-
-                        if let Err(e) = self
-                            .persisted(steamid, queries::upsert_playtime(&mut conn, new_playtime))
-                        {
-                            log::error!(
-                                "Failed to persist playtime for {}: {}",
-                                steamid.to_u64(),
-                                e
-                            );
-                        }
-
-                        // Update playtimes_fetched timestamp
-                        if let Err(e) = self.persisted(
-                            steamid,
-                            queries::update_account_playtimes_fetched(
-                                &mut conn,
-                                steamid.to_u64() as i64,
-                                current_time,
-                            ),
-                        ) {
-                            log::error!(
-                                "Failed to update playtimes_fetched for {}: {}",
-                                steamid.to_u64(),
-                                e
-                            );
-                        } else {
-                            log::info!(
-                                "Updated playtimes_fetched timestamp for {} (Unknown playtime)",
-                                steamid.to_u64()
-                            );
-                        }
-                    }
-                }
-                Tf2PlayMinutes::Loading => {
-                    // Don't save Loading state
-                }
+    /// Sends cached playtime and returns whether it can be used without a live fetch.
+    fn send_cached_playtime(&mut self, player: &Player, current_time: i64) -> bool {
+        let Ok(mut conn) = self.db.get() else {
+            return false;
+        };
+        let steamid = player.steamid;
+        let name = &player.name;
+        let id = steamid.to_u64();
+        let Ok(Some(record)) = queries::get_playtime(&mut conn, id as i64, Game::Tf2) else {
+            log::info!("No playtime found in database for {name}, will fetch from API");
+            return false;
+        };
+        let playtime = match record.play_minutes {
+            Some(minutes) => {
+                log::info!("Found playtime in database for {name} ({id}): {minutes} minutes");
+                Tf2PlayMinutes::PlayMinutes(minutes as u32)
             }
+            None => {
+                log::info!("Found Unknown playtime in database for {name} ({id})");
+                Tf2PlayMinutes::Unknown
+            }
+        };
+
+        // Older cache entries may lack a fetch timestamp.
+        let should_refresh = match queries::get_account_by_steam_id(&mut conn, id as i64) {
+            Ok(Some(account)) => match account.playtimes_fetched {
+                Some(timestamp) => {
+                    let age = current_time - timestamp;
+                    let outdated = age > DB_CACHE_TTL_PLAYTIME_SECONDS;
+                    log::info!("Playtime timestamp for {name}: age={age}s, outdated={outdated}");
+                    outdated
+                }
+                None => {
+                    log::info!("Playtime timestamp for {name} is None, not refreshing");
+                    false
+                }
+            },
+            _ => {
+                log::info!("No account record for {name}, not refreshing");
+                false
+            }
+        };
+        if should_refresh {
+            log::info!("Sending outdated cached playtime for {name}, will refresh");
+        } else {
+            log::info!("Using cached playtime from database for {name}");
+        }
+        self.send(SteamApiMsg::Tf2Playtime(steamid, playtime));
+        !should_refresh
+    }
+
+    fn save_playtime(&self, steamid: SteamID, playtime: Tf2PlayMinutes) {
+        let play_minutes = match playtime {
+            Tf2PlayMinutes::PlayMinutes(minutes) => Some(i64::from(minutes)),
+            Tf2PlayMinutes::Unknown => None,
+            Tf2PlayMinutes::Loading => return,
+        };
+        let Ok(mut conn) = self.db.get() else {
+            return;
+        };
+        let id = steamid.to_u64();
+        let current_time = Timestamp::now().as_second();
+        let new_playtime = NewPlaytime {
+            steam_id: id as i64,
+            game: Game::Tf2,
+            play_minutes,
+            last_updated: current_time,
+        };
+
+        if let Err(error) =
+            self.persisted(steamid, queries::upsert_playtime(&mut conn, new_playtime))
+        {
+            log::error!("Failed to persist playtime for {id}: {error}");
+        }
+
+        if let Err(error) = self.persisted(
+            steamid,
+            queries::update_account_playtimes_fetched(&mut conn, id as i64, current_time),
+        ) {
+            log::error!("Failed to update playtimes_fetched for {id}: {error}");
+        } else if play_minutes.is_none() {
+            log::info!("Updated playtimes_fetched timestamp for {id} (Unknown playtime)");
+        } else {
+            log::info!("Updated playtimes_fetched timestamp for {id}");
         }
     }
 
@@ -1067,6 +983,44 @@ mod profile_tests {
                 matches!(messages.try_recv().unwrap(), SteamApiMsg::FriendsList(id, friends)
                 if id == steamid && friends == HashSet::from([friend]))
             );
+        }
+    }
+
+    #[test]
+    fn cached_playtime_is_sent_even_when_it_needs_refresh() {
+        let app = test_app();
+        let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        seed_account(&app, steamid, "Profile");
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        let player = Player {
+            steamid,
+            ..Default::default()
+        };
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
+        let fetched_at = 100;
+        let expiry = fetched_at + DB_CACHE_TTL_PLAYTIME_SECONDS;
+
+        worker.save_playtime(steamid, Tf2PlayMinutes::Loading);
+        assert!(!worker.send_cached_playtime(&player, expiry));
+        assert!(messages.try_recv().is_err());
+
+        for playtime in [Tf2PlayMinutes::PlayMinutes(600), Tf2PlayMinutes::Unknown] {
+            worker.save_playtime(steamid, playtime.clone());
+            queries::update_account_playtimes_fetched(
+                &mut app.db.get().unwrap(),
+                steamid.to_u64() as i64,
+                fetched_at,
+            )
+            .unwrap();
+
+            assert!(worker.send_cached_playtime(&player, expiry));
+            assert!(!worker.send_cached_playtime(&player, expiry + 1));
+            for _ in 0..2 {
+                assert!(matches!(
+                    messages.try_recv().unwrap(),
+                    SteamApiMsg::Tf2Playtime(id, cached) if id == steamid && cached == playtime
+                ));
+            }
         }
     }
 
