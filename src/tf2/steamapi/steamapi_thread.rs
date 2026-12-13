@@ -1,4 +1,7 @@
-use super::{SteamApi, SteamProfileComment, get_steam_comments::get_steam_profile_comments};
+use super::{
+    SteamApi, SteamProfileComment,
+    get_steam_comments::{CommentsFetchError, get_steam_profile_comments},
+};
 use crate::config::{
     DB_CACHE_TTL_ACCOUNT_SECONDS, DB_CACHE_TTL_COMMENTS_SECONDS, DB_CACHE_TTL_FRIENDLIST_SECONDS,
     DB_CACHE_TTL_PLAYTIME_SECONDS, NUM_ACCOUNT_AGES_TO_APPROX, NUM_FRIENDS_TO_FETCH,
@@ -12,7 +15,7 @@ use crate::{
     appbus::AppBus,
     models::{
         app_settings::AppSettings,
-        player_profile::{FetchStatus, PlayerProfile},
+        player_profile::{FetchStatus, PlayerProfile, ProfileCommentsError, ProfileEvent},
         steamid::SteamID,
     },
     tf2::{
@@ -20,7 +23,7 @@ use crate::{
         steamapi::SteamApiMsg,
     },
 };
-use diesel::{QueryResult, SqliteConnection};
+use diesel::{Connection, QueryResult, SqliteConnection};
 use jiff::Timestamp;
 use std::{
     collections::{HashMap, HashSet},
@@ -50,6 +53,7 @@ pub struct SteamApiThread {
     detail_started: HashMap<SteamID, Instant>,
     detail_attempted: HashMap<SteamID, Instant>,
     detail_status: HashMap<SteamID, FetchStatus>,
+    comments_pause: Option<(Instant, Duration)>,
 }
 
 impl SteamApiThread {
@@ -66,6 +70,7 @@ impl SteamApiThread {
             detail_started: HashMap::new(),
             detail_attempted: HashMap::new(),
             detail_status: HashMap::new(),
+            comments_pause: None,
         }
     }
 
@@ -107,9 +112,11 @@ impl SteamApiThread {
     fn detail_state(&mut self, id: SteamID, status: FetchStatus) {
         if self.detail_status.get(&id) != Some(&status) {
             self.detail_status.insert(id, status.clone());
-            self.bus.lock().unwrap().profile_events.broadcast(
-                crate::models::player_profile::ProfileEvent::FetchStatus(id, status),
-            );
+            self.bus
+                .lock()
+                .unwrap()
+                .profile_events
+                .broadcast(ProfileEvent::FetchStatus(id, status));
         }
     }
 
@@ -120,11 +127,13 @@ impl SteamApiThread {
                 .lock()
                 .unwrap()
                 .profile_events
-                .broadcast(crate::models::player_profile::ProfileEvent::Changed(id));
+                .broadcast(ProfileEvent::Changed(id));
         } else {
-            self.bus.lock().unwrap().profile_events.broadcast(
-                crate::models::player_profile::ProfileEvent::FetchStatus(id, FetchStatus::Failed),
-            );
+            self.bus
+                .lock()
+                .unwrap()
+                .profile_events
+                .broadcast(ProfileEvent::FetchStatus(id, FetchStatus::CacheWriteFailed));
         }
         result
     }
@@ -145,7 +154,7 @@ impl SteamApiThread {
         self.fetch_steam_bans(&lobby);
         self.fetch_friends(&lobby);
         self.fetch_playtimes(&lobby);
-        self.fetch_comments(&lobby);
+        self.fetch_comments(&lobby, get_steam_profile_comments);
         self.approximate_account_ages(&lobby);
         self.update_profile_fetch_statuses(requested);
     }
@@ -223,12 +232,12 @@ impl SteamApiThread {
                     let status = if self.cached_profile_is_complete(id) {
                         FetchStatus::Ready
                     } else {
-                        FetchStatus::Failed
+                        FetchStatus::CacheIncomplete
                     };
                     self.detail_state(id, status);
                 }
             } else if self.detail_started[&id].elapsed() > Duration::from_secs(30) {
-                self.detail_state(id, FetchStatus::Failed);
+                self.detail_state(id, FetchStatus::TimedOut);
             }
         }
     }
@@ -788,27 +797,41 @@ impl SteamApiThread {
         ));
     }
 
-    fn fetch_comments(&mut self, lobby: &Lobby) {
+    fn fetch_comments(
+        &mut self,
+        lobby: &Lobby,
+        mut fetch: impl FnMut(u64) -> Result<Vec<SteamProfileComment>, CommentsFetchError>,
+    ) {
+        if self
+            .comments_pause
+            .is_some_and(|(started, delay)| started.elapsed() < delay)
+        {
+            return;
+        }
+        self.comments_pause = None;
         let current_time = Timestamp::now().as_second();
         let mut comments_to_fetch = Vec::new();
         for player in &lobby.players {
             if player.profile_comments.is_none() && !self.send_cached_comments(player, current_time)
             {
-                comments_to_fetch.push(player.steamid);
+                comments_to_fetch.push(player);
             }
         }
 
-        for steamid in comments_to_fetch
+        for player in comments_to_fetch
             .into_iter()
             .take(NUM_PROFILE_COMMENTS_TO_FETCH)
         {
-            if let Some(player) = lobby.get_player(None, Some(steamid)) {
-                self.fetch_live_comments(player);
+            log::info!("Fetching profile comments for {}", player.name);
+            let result = fetch(player.steamid.to_u64());
+            self.handle_comments_result(player.steamid, result);
+            if self.comments_pause.is_some() {
+                break;
             }
         }
     }
 
-    /// Sends usable cached data and returns whether it is fresh enough to skip the live fetch.
+    /// Marks fresh cached comments complete. The profile panel reads stale comments from the database.
     fn send_cached_comments(&mut self, player: &Player, current_time: i64) -> bool {
         let Ok(mut conn) = self.db.get() else {
             return false;
@@ -839,62 +862,87 @@ impl SteamApiThread {
         let fresh = DB_CACHE_TTL_COMMENTS_SECONDS > 0 && recent && !missing_avatars;
         if fresh {
             log::info!("Using cached comments from database for {}", player.name);
-            self.send(SteamApiMsg::ProfileComments(steamid, comments));
-        } else if !comments.is_empty() && !missing_avatars {
-            log::info!(
-                "Sending outdated cached comments for {}, will refresh",
-                player.name
-            );
+            self.report_comments_error(steamid, None);
             self.send(SteamApiMsg::ProfileComments(steamid, comments));
         }
         fresh
     }
 
-    fn fetch_live_comments(&mut self, player: &Player) {
-        let steamid = player.steamid;
-        log::info!("Fetching profile comments for {}", player.name);
-        let Some(comments) = get_steam_profile_comments(steamid.to_u64()) else {
-            log::info!("Error fetching comments for {}", steamid.to_u64());
-            // Mark as empty to avoid another live request for this player.
-            self.send(SteamApiMsg::ProfileComments(steamid, Vec::new()));
-            return;
+    fn handle_comments_result(
+        &mut self,
+        steamid: SteamID,
+        result: Result<Vec<SteamProfileComment>, CommentsFetchError>,
+    ) {
+        let comments = match result {
+            Ok(comments) => comments,
+            Err(CommentsFetchError::RateLimited(delay)) => {
+                self.comments_pause = Some((Instant::now(), delay));
+                log::info!("Steam Community rate limited comment requests for {delay:?}");
+                self.report_comments_error(steamid, Some(ProfileCommentsError::RateLimited));
+                return;
+            }
+            Err(error) => {
+                let status = match error {
+                    CommentsFetchError::PrivateProfile => ProfileCommentsError::PrivateProfile,
+                    CommentsFetchError::Request(ref error) => {
+                        log::info!("Error fetching comments for {}: {error}", steamid.to_u64());
+                        ProfileCommentsError::SteamCommunity
+                    }
+                    _ => {
+                        log::info!("Unexpected Steam comment reply for {}", steamid.to_u64());
+                        ProfileCommentsError::SteamCommunity
+                    }
+                };
+                self.report_comments_error(steamid, Some(status));
+                // Mark the attempt complete in memory. The database keeps any cached comments.
+                self.send(SteamApiMsg::ProfileComments(steamid, Vec::new()));
+                return;
+            }
         };
         self.send(SteamApiMsg::ProfileComments(steamid, comments.clone()));
-        self.save_comments(steamid, &comments);
+        let error = match self.save_comments(steamid, &comments) {
+            Ok(()) => None,
+            Err(error) => {
+                log::error!("Could not save comments for {}: {error}", steamid.to_u64());
+                Some(ProfileCommentsError::CacheWrite)
+            }
+        };
+        self.report_comments_error(steamid, error);
     }
 
-    fn save_comments(&self, steamid: SteamID, comments: &[SteamProfileComment]) {
-        let Ok(mut conn) = self.db.get() else {
-            return;
-        };
+    fn report_comments_error(&self, id: SteamID, error: Option<ProfileCommentsError>) {
+        self.bus
+            .lock()
+            .unwrap()
+            .profile_events
+            .broadcast(ProfileEvent::CommentsError(id, error));
+    }
+
+    fn save_comments(
+        &self,
+        steamid: SteamID,
+        comments: &[SteamProfileComment],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut conn = self.db.get()?;
         let id = steamid.to_u64() as i64;
         let current_time = Timestamp::now().as_second();
-        for comment in comments {
-            let new_comment = NewComment {
-                steam_id: id,
-                writer_steam_id: comment.steamid.to_u64() as i64,
-                writer_name: comment.name.clone(),
-                writer_avatar_thumb: comment.avatar_thumb.clone(),
-                comment: comment.comment.clone(),
-                created_date: current_time,
-                deleted_date: None,
-            };
-            if let Err(error) =
-                self.persisted(steamid, queries::insert_comment(&mut conn, new_comment))
-            {
-                log::debug!("Comment already exists or error: {error}");
+        let result = conn.transaction(|conn| {
+            for comment in comments {
+                let new_comment = NewComment {
+                    steam_id: id,
+                    writer_steam_id: comment.steamid.to_u64() as i64,
+                    writer_name: comment.name.clone(),
+                    writer_avatar_thumb: comment.avatar_thumb.clone(),
+                    comment: comment.comment.clone(),
+                    created_date: current_time,
+                    deleted_date: None,
+                };
+                queries::insert_comment(conn, new_comment)?;
             }
-        }
-
-        if let Err(error) = self.persisted(
-            steamid,
-            queries::update_account_comments_fetched(&mut conn, id, current_time),
-        ) {
-            log::error!(
-                "Failed to update comments_fetched for {}: {error}",
-                steamid.to_u64()
-            );
-        }
+            queries::update_account_comments_fetched(conn, id, current_time)
+        });
+        self.persisted(steamid, result)?;
+        Ok(())
     }
 }
 
@@ -977,7 +1025,7 @@ mod profile_tests {
         let failure: diesel::QueryResult<()> = Err(diesel::result::Error::RollbackTransaction);
         assert!(worker.persisted(id, failure).is_err());
         assert!(
-            matches!(events.try_recv().unwrap(), ProfileEvent::FetchStatus(value, FetchStatus::Failed) if value == id)
+            matches!(events.try_recv().unwrap(), ProfileEvent::FetchStatus(value, FetchStatus::CacheWriteFailed) if value == id)
         );
         assert!(events.try_recv().is_err());
     }
@@ -1023,6 +1071,67 @@ mod profile_tests {
     }
 
     #[test]
+    fn rate_limit_pauses_all_comment_requests_and_preserves_cached_comments() {
+        let app = test_app();
+        let first = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        let second = SteamID::from_u64(first.to_u64() + 1);
+        seed_account(&app, first, "First profile");
+        seed_account(&app, second, "Second profile");
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        worker
+            .save_comments(
+                first,
+                &[SteamProfileComment {
+                    steamid: second,
+                    name: "Author".into(),
+                    avatar_thumb: "avatar.png".into(),
+                    comment: "Cached comment".into(),
+                }],
+            )
+            .unwrap();
+        let first_id = first.to_u64() as i64;
+        queries::update_account_comments_fetched(&mut app.db.get().unwrap(), first_id, 100)
+            .unwrap();
+        let mut lobby = app.shared_lobby.get();
+        for steamid in [first, second] {
+            lobby.players.push(Player {
+                steamid,
+                ..Default::default()
+            });
+        }
+
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
+        let mut requests = Vec::new();
+        let delay = Duration::from_secs(60);
+        let mut rate_limited = |id| {
+            requests.push(id);
+            Err(CommentsFetchError::RateLimited(delay))
+        };
+        worker.fetch_comments(&lobby, &mut rate_limited);
+        worker.fetch_comments(&lobby, &mut rate_limited);
+        assert_eq!(requests, [first.to_u64()]);
+        assert!(messages.try_recv().is_err());
+        {
+            let mut conn = app.db.get().unwrap();
+            let rows = queries::get_active_comments_for_account(&mut conn, first_id).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].comment, "Cached comment");
+            let account = queries::get_account_by_steam_id(&mut conn, first_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(account.comments_fetched, Some(100));
+        }
+
+        worker.comments_pause = Some((Instant::now(), Duration::ZERO));
+        requests.clear();
+        worker.fetch_comments(&lobby, |id| {
+            requests.push(id);
+            Ok(Vec::new())
+        });
+        assert_eq!(requests, [first.to_u64(), second.to_u64()]);
+    }
+
+    #[test]
     fn missing_comment_avatars_trigger_refresh_even_with_a_fresh_timestamp() {
         let app = test_app();
         let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
@@ -1044,15 +1153,17 @@ mod profile_tests {
             if id == steamid && comments.is_empty())
         );
 
-        worker.save_comments(
-            steamid,
-            &[SteamProfileComment {
+        worker
+            .save_comments(
                 steamid,
-                name: "Profile".into(),
-                avatar_thumb: String::new(),
-                comment: "An older cached comment".into(),
-            }],
-        );
+                &[SteamProfileComment {
+                    steamid,
+                    name: "Profile".into(),
+                    avatar_thumb: String::new(),
+                    comment: "An older cached comment".into(),
+                }],
+            )
+            .unwrap();
         assert!(!worker.send_cached_comments(&player, Timestamp::now().as_second()));
         assert!(messages.try_recv().is_err());
     }

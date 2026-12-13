@@ -3,7 +3,11 @@ use super::{
     playtime::add_playtime,
 };
 use crate::{
-    models::{AppWin, player_profile::FetchStatus, steamid::SteamID},
+    models::{
+        AppWin,
+        player_profile::{FetchStatus, ProfileCommentsError},
+        steamid::SteamID,
+    },
     tf2::lobby::{Player, PlayerKill, Tf2PlayMinutes},
 };
 use eframe::egui::{self, Image, OpenUrl, ScrollArea, Ui, Vec2};
@@ -69,7 +73,7 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
         Err(error) => {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                format!("Could not load player: {error}"),
+                format!("Could not load the player profile from the local database. {error}"),
             );
             return;
         }
@@ -85,10 +89,14 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
         .cloned()
         .or_else(|| live.and_then(|p| p.reputation.clone()));
     let player = &display;
-    let (loading, missing) = match app_win.profile_status.get(&steamid) {
+    let status = app_win.profile_status.get(&steamid);
+    let (loading, missing) = match status {
         None | Some(FetchStatus::Loading) => (true, "Loading…"),
-        Some(FetchStatus::Failed) => (false, "Could not fetch data"),
-        Some(FetchStatus::Ready | FetchStatus::Unavailable) => (false, "Not available"),
+        Some(FetchStatus::TimedOut) => (false, "Profile update timed out"),
+        Some(FetchStatus::CacheIncomplete) => (false, "Missing from the local database"),
+        Some(FetchStatus::CacheWriteFailed) => (false, "Could not update the local database"),
+        Some(FetchStatus::Unavailable) => (false, "Steam Web API key is missing"),
+        Some(FetchStatus::Ready) => (false, "Not available"),
     };
     if let Some(live) = live {
         add_player_kick_buttons(app_win, live, ui);
@@ -124,12 +132,26 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
 
     ui.label("");
 
-    if player.profile_comments.is_none() && !loading {
-        ui.heading("Profile Comments");
-        ui.label(missing);
-    } else {
-        add_profile_comments(player, ui);
-    }
+    let comments_error = match app_win.profile_comments_errors.get(&steamid) {
+        Some(ProfileCommentsError::SteamCommunity) => {
+            Some("Could not fetch comments from Steam Community.")
+        }
+        Some(ProfileCommentsError::PrivateProfile) => Some("This Steam profile is private."),
+        Some(ProfileCommentsError::RateLimited) => {
+            Some("Steam Community is limiting comment requests. Retrying later.")
+        }
+        Some(ProfileCommentsError::CacheWrite) => {
+            Some("Could not save comments to the local database.")
+        }
+        None => None,
+    };
+    let comments_placeholder = match status {
+        None | Some(FetchStatus::Loading) => "Loading comments from Steam Community…",
+        Some(FetchStatus::Unavailable) => "A Steam Web API key is required to fetch comments.",
+        Some(FetchStatus::TimedOut) => "Timed out waiting for profile data.",
+        _ => "No comments available in the local database.",
+    };
+    add_profile_comments(player, ui, comments_placeholder, comments_error);
 }
 
 fn add_profile_summary(player: &Player, ui: &mut Ui, loading: bool, missing: &str) {
@@ -347,7 +369,9 @@ fn add_player_sourcebans(player: &Player, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::{
-        models::player_profile::{FetchStatus, seed_account, test_app},
+        models::player_profile::{
+            FetchStatus, ProfileCommentsError, ProfileEvent, seed_account, test_app,
+        },
         tf2::lobby::Player,
     };
 
@@ -377,6 +401,46 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn profile_comments_show_the_failed_source() {
+        let mut app = test_app();
+        let id = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        for (error, message) in [
+            (
+                ProfileCommentsError::SteamCommunity,
+                "Could not fetch comments from Steam Community.",
+            ),
+            (
+                ProfileCommentsError::PrivateProfile,
+                "This Steam profile is private.",
+            ),
+            (
+                ProfileCommentsError::RateLimited,
+                "Steam Community is limiting comment requests. Retrying later.",
+            ),
+            (
+                ProfileCommentsError::CacheWrite,
+                "Could not save comments to the local database.",
+            ),
+        ] {
+            app.bus
+                .lock()
+                .unwrap()
+                .profile_events
+                .broadcast(ProfileEvent::CommentsError(id, Some(error)));
+            app.get_latest_lobby();
+            assert!(render(&app, id).contains(message));
+        }
+
+        app.bus
+            .lock()
+            .unwrap()
+            .profile_events
+            .broadcast(ProfileEvent::CommentsError(id, None));
+        app.get_latest_lobby();
+        assert!(render(&app, id).contains("Loading comments from Steam Community"));
     }
 
     #[test]

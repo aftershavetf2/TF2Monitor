@@ -32,6 +32,7 @@ pub struct AppWin {
     pub profiles: std::cell::RefCell<HashMap<SteamID, player_profile::PlayerProfile>>,
     pub profile_events: bus::BusReader<player_profile::ProfileEvent>,
     pub profile_status: HashMap<SteamID, player_profile::FetchStatus>,
+    pub profile_comments_errors: HashMap<SteamID, player_profile::ProfileCommentsError>,
     pub profile_reputations: HashMap<SteamID, crate::reputation::Reputation>,
     pub match_snapshots: HashMap<SteamID, player_profile::MatchSnapshot>,
     pub lobby: Lobby,
@@ -100,6 +101,7 @@ impl AppWin {
             profiles: Default::default(),
             profile_events,
             profile_status: HashMap::new(),
+            profile_comments_errors: HashMap::new(),
             profile_reputations: HashMap::new(),
             match_snapshots: HashMap::new(),
             lobby: Lobby::new(settings.self_steamid64),
@@ -205,6 +207,13 @@ impl AppWin {
                 }
                 player_profile::ProfileEvent::FetchStatus(id, status) => {
                     self.profile_status.insert(id, status);
+                }
+                player_profile::ProfileEvent::CommentsError(id, error) => {
+                    if let Some(error) = error {
+                        self.profile_comments_errors.insert(id, error);
+                    } else {
+                        self.profile_comments_errors.remove(&id);
+                    }
                 }
                 player_profile::ProfileEvent::Reputation(value) => {
                     self.profile_reputations.insert(value.steamid, value);

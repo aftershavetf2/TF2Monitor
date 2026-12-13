@@ -1,38 +1,70 @@
 use super::SteamProfileComment;
 use crate::models::steamid::SteamID;
+use jiff::Timestamp;
+use reqwest::{StatusCode, header::RETRY_AFTER};
 use serde::Deserialize;
-use std::error::Error;
+use std::time::Duration;
 
-#[derive(Debug, Deserialize)]
-pub struct Reply {
-    pub success: bool,
-    pub comments_html: String,
-    // pub timelastpost: i64,
+const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub(super) enum CommentsFetchError {
+    PrivateProfile,
+    RateLimited(Duration),
+    Request(reqwest::Error),
+    InvalidReply,
 }
 
-pub fn get_steam_profile_comments(steam_id: u64) -> Option<Vec<SteamProfileComment>> {
-    let data = get_data(steam_id);
-    match data {
-        Ok(reply) => {
-            if !reply.success {
-                return None;
-            }
+#[derive(Debug, Deserialize)]
+struct Reply {
+    success: bool,
+    comments_html: Option<String>,
+    error: Option<String>,
+}
 
-            let comments = parse_comments(&reply.comments_html);
-            Some(comments)
+impl Reply {
+    fn into_comments(self) -> Result<Vec<SteamProfileComment>, CommentsFetchError> {
+        match (self.success, self.comments_html, self.error.as_deref()) {
+            (true, Some(html), _) => Ok(parse_comments(&html)),
+            (false, _, Some("This profile is private.")) => Err(CommentsFetchError::PrivateProfile),
+            _ => Err(CommentsFetchError::InvalidReply),
         }
-        Err(_) => None,
     }
 }
 
-fn get_data(steam_id: u64) -> Result<Reply, Box<dyn Error>> {
+pub(super) fn get_steam_profile_comments(
+    steam_id: u64,
+) -> Result<Vec<SteamProfileComment>, CommentsFetchError> {
     let url = format!(
         "https://steamcommunity.com/comment/Profile/render/{}/-1/?start=0&totalcount=338&count=50&sessionid=&feature2=-1",
         steam_id
     );
 
-    let data = reqwest::blocking::get(&url)?.text()?;
-    Ok(serde_json::from_str::<Reply>(&data)?)
+    let response = reqwest::blocking::get(&url).map_err(CommentsFetchError::Request)?;
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response.headers().get(RETRY_AFTER);
+        let delay = retry_after
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_retry_after(value, Timestamp::now()))
+            .unwrap_or(DEFAULT_RETRY_DELAY);
+        return Err(CommentsFetchError::RateLimited(
+            delay.max(Duration::from_secs(1)),
+        ));
+    }
+
+    response
+        .error_for_status()
+        .and_then(|response| response.json::<Reply>())
+        .map_err(CommentsFetchError::Request)?
+        .into_comments()
+}
+
+fn parse_retry_after(value: &str, now: Timestamp) -> Option<Duration> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = jiff::fmt::rfc2822::parse(value).ok()?;
+    Duration::try_from(date.timestamp().duration_since(now)).ok()
 }
 
 fn parse_comments(html: &str) -> Vec<SteamProfileComment> {
@@ -127,6 +159,28 @@ fn comment_text(body: scraper::ElementRef<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_private_profile_reply_without_comment_html() {
+        let reply: Reply =
+            serde_json::from_str(r#"{"success":false,"error":"This profile is private."}"#)
+                .unwrap();
+        assert!(matches!(
+            reply.into_comments(),
+            Err(CommentsFetchError::PrivateProfile)
+        ));
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let now = Timestamp::UNIX_EPOCH;
+        assert_eq!(parse_retry_after("90", now), Some(Duration::from_secs(90)));
+        assert_eq!(
+            parse_retry_after("Thu, 01 Jan 1970 00:01:30 GMT", now),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(parse_retry_after("invalid", now), None);
+    }
 
     fn parse_body(body: &str) -> String {
         let html = format!(

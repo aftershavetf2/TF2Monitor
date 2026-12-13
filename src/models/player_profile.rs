@@ -170,7 +170,17 @@ pub enum FetchStatus {
     Loading,
     Ready,
     Unavailable,
-    Failed,
+    TimedOut,
+    CacheIncomplete,
+    CacheWriteFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileCommentsError {
+    SteamCommunity,
+    PrivateProfile,
+    RateLimited,
+    CacheWrite,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +188,7 @@ pub enum ProfileEvent {
     MarkingError(String),
     Changed(SteamID),
     FetchStatus(SteamID, FetchStatus),
+    CommentsError(SteamID, Option<ProfileCommentsError>),
     Reputation(crate::reputation::Reputation),
 }
 

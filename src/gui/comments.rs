@@ -1,18 +1,29 @@
 use crate::tf2::{lobby::Player, steamapi::SteamProfileComment};
 use eframe::egui::{self, Color32, OpenUrl, RichText, Sense, Ui};
 
-pub fn add_profile_comments(player: &Player, ui: &mut Ui) {
+pub fn add_profile_comments(player: &Player, ui: &mut Ui, placeholder: &str, error: Option<&str>) {
     ui.vertical(|ui| {
         ui.heading("Profile Comments");
 
-        if let Some(comments) = &player.profile_comments {
-            ui.push_id("comments", |ui| {
-                for (index, comment) in comments.iter().enumerate() {
-                    ui.push_id(index, |ui| add_comment_row(ui, comment));
-                }
-            });
-        } else {
-            ui.label("Loading comments...");
+        if let Some(error) = error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+
+        match &player.profile_comments {
+            Some(comments) if !comments.is_empty() => {
+                ui.push_id("comments", |ui| {
+                    for (index, comment) in comments.iter().enumerate() {
+                        ui.push_id(index, |ui| add_comment_row(ui, comment));
+                    }
+                });
+            }
+            Some(_) if error.is_none() => {
+                ui.label("No profile comments to display.");
+            }
+            None if error.is_none() => {
+                ui.label(placeholder);
+            }
+            _ => {}
         }
     });
 }
