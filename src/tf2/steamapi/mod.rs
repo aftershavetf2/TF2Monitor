@@ -48,8 +48,10 @@ pub struct SteamApiPlayer {
     pub personaname: String,
     pub communityvisibilitystate: u8,
     // profileurl: String,
+    #[serde(default)]
     pub avatar: String,
     // pub avatarmedium: String,
+    #[serde(default)]
     pub avatarfull: String,
     // avatarhash: String,
     pub timecreated: Option<u64>,
@@ -93,7 +95,7 @@ impl SteamApi {
         get_friendlist::get_friendlist(&self.steam_api_key, steamid)
     }
 
-    pub fn get_tf2_play_minutes(&self, steamid: SteamID) -> Tf2PlayMinutes {
+    pub fn get_tf2_play_minutes(&self, steamid: SteamID) -> Option<u32> {
         get_tf2_play_minutes::get_tf2_play_minutes(&self.steam_api_key, steamid)
     }
 

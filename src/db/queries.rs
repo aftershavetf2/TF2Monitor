@@ -106,31 +106,43 @@ pub fn add_player_manually(conn: &mut SqliteConnection, steamid: SteamID) -> Que
 }
 
 /// Insert or update an account record.
-/// When updating existing records, preserves timestamp fields (friends_fetched, comments_fetched,
-/// playtimes_fetched) and only updates account info fields.
+/// Preserve previously fetched profile fields when an update omits them.
 pub fn upsert_account(
     conn: &mut SqliteConnection,
     new_account: NewAccount,
-) -> Result<(), diesel::result::Error> {
+) -> QueryResult<Account> {
     use account::dsl;
+    use diesel::{dsl::case_when, upsert::excluded};
 
     diesel::insert_into(account::table)
         .values(&new_account)
         .on_conflict(account::steam_id)
         .do_update()
         .set((
-            dsl::name.eq(diesel::dsl::case_when(dsl::name_from_server, dsl::name)
-                .otherwise(diesel::upsert::excluded(dsl::name))),
-            dsl::created_date.eq(&new_account.created_date),
-            dsl::avatar_thumb_url.eq(&new_account.avatar_thumb_url),
-            dsl::avatar_full_url.eq(&new_account.avatar_full_url),
+            dsl::name
+                .eq(case_when(dsl::name_from_server, dsl::name).otherwise(excluded(dsl::name))),
+            dsl::created_date.eq(case_when(
+                excluded(dsl::created_date).is_not_null(),
+                excluded(dsl::created_date),
+            )
+            .otherwise(dsl::created_date)),
+            dsl::avatar_thumb_url.eq(case_when(
+                excluded(dsl::avatar_thumb_url).ne(""),
+                excluded(dsl::avatar_thumb_url),
+            )
+            .otherwise(dsl::avatar_thumb_url)),
+            dsl::avatar_full_url.eq(case_when(
+                excluded(dsl::avatar_full_url).ne(""),
+                excluded(dsl::avatar_full_url),
+            )
+            .otherwise(dsl::avatar_full_url)),
             dsl::public_profile.eq(&new_account.public_profile),
             dsl::last_updated.eq(&new_account.last_updated),
             // Note: We deliberately do NOT update the *_fetched timestamp fields here
             // to preserve them. They are managed by their respective update functions.
         ))
-        .execute(conn)?;
-    Ok(())
+        .returning(Account::as_returning())
+        .get_result(conn)
 }
 
 /// Save a name seen in the lobby without marking its Steam profile as fetched.
@@ -173,7 +185,11 @@ pub fn upsert_friendship(
         .on_conflict((dsl::steam_id, dsl::friend_steam_id))
         .do_update()
         .set((
-            dsl::friend_name.eq(&new_friendship.friend_name),
+            dsl::friend_name.eq(diesel::dsl::case_when(
+                diesel::upsert::excluded(dsl::friend_name).eq("Unknown"),
+                dsl::friend_name,
+            )
+            .otherwise(diesel::upsert::excluded(dsl::friend_name))),
             dsl::unfriend_date.eq::<Option<i64>>(None),
         ))
         .execute(conn)?;
@@ -251,7 +267,7 @@ pub fn update_account_friends_fetched(
         avatar_thumb_url: String::new(),
         avatar_full_url: String::new(),
         public_profile: false,
-        last_updated: friends_fetched,
+        last_updated: 0,
         friends_fetched: Some(friends_fetched),
         comments_fetched: None,
         playtimes_fetched: None,
@@ -287,7 +303,7 @@ pub fn update_account_comments_fetched(
         avatar_thumb_url: String::new(),
         avatar_full_url: String::new(),
         public_profile: false,
-        last_updated: comments_fetched,
+        last_updated: 0,
         friends_fetched: None,
         comments_fetched: Some(comments_fetched),
         playtimes_fetched: None,
@@ -323,7 +339,7 @@ pub fn update_account_playtimes_fetched(
         avatar_thumb_url: String::new(),
         avatar_full_url: String::new(),
         public_profile: false,
-        last_updated: playtimes_fetched,
+        last_updated: 0,
         friends_fetched: None,
         comments_fetched: None,
         playtimes_fetched: Some(playtimes_fetched),

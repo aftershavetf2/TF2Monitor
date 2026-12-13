@@ -36,15 +36,6 @@ impl SteamID {
         Self(steamid64)
     }
 
-    pub fn from_u64_string(steamid64: &String) -> Option<Self> {
-        if let Ok(steamid64) = steamid64.parse::<u64>() {
-            Some(Self::from_u64(steamid64))
-        } else {
-            log::debug!("Failed to parse SteamID64: '{}'", steamid64);
-            None
-        }
-    }
-
     pub fn from_steam_id32(steamid32: &str) -> Self {
         if steamid32.starts_with("[U:1:") && steamid32.ends_with(']') {
             let steamid32 = steamid32

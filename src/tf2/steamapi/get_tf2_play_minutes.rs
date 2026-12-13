@@ -1,4 +1,4 @@
-use crate::{models::steamid::SteamID, tf2::lobby::Tf2PlayMinutes};
+use crate::models::steamid::SteamID;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -17,31 +17,21 @@ struct Envelope {
     response: Payload,
 }
 
-pub fn get_tf2_play_minutes(steam_api_key: &String, steamid: SteamID) -> Tf2PlayMinutes {
+pub fn get_tf2_play_minutes(steam_api_key: &str, steamid: SteamID) -> Option<u32> {
     let url = format!(
-        "http://api.steampowered.com/IPlayerService/GetRecentlyPlayedGames/v0001/?key={}&steamid={}&count=50&format=json",
+        "https://api.steampowered.com/IPlayerService/GetRecentlyPlayedGames/v0001/?key={}&steamid={}&count=50&format=json",
         steam_api_key,
         steamid.to_u64()
     );
 
-    if let Ok(data) = reqwest::blocking::get(&url).and_then(|response| response.text())
-        && let Ok(reply) = serde_json::from_str::<Envelope>(&data)
-    {
-        match reply
-            .response
-            .games
-            .iter()
-            .find(|g| g.appid == 440)
-            .map(|game| game.playtime_forever)
-        {
-            Some(playtime) => {
-                return Tf2PlayMinutes::PlayMinutes(playtime);
-            }
-            None => {
-                return Tf2PlayMinutes::Unknown;
-            }
-        }
-    }
-
-    Tf2PlayMinutes::Unknown
+    let reply = reqwest::blocking::get(&url)
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(|response| response.json::<Envelope>())
+        .ok()?;
+    reply
+        .response
+        .games
+        .into_iter()
+        .find(|game| game.appid == 440)
+        .map(|game| game.playtime_forever)
 }

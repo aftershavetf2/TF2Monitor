@@ -61,36 +61,32 @@ pub fn get_bans(steam_api_key: &String, steamids: Vec<SteamID>) -> Option<Vec<St
         steam_api_key, steamids
     );
 
-    let response = get(url);
-    match response {
-        Ok(response) => {
-            match response.json::<Envelope>() {
-                Ok(reply) => {
-                    let bans: Vec<SteamPlayerBan> = reply
-                        .players
-                        .iter()
-                        .map(|ban| SteamPlayerBan {
-                            steamid: SteamID::from_u64_string(&ban.steamid).unwrap_or_default(),
-                            community_banned: ban.community_banned,
-                            vac_banned: ban.vac_banned,
-                            number_of_vac_bans: ban.number_of_vac_bans,
-                            days_since_last_ban: ban.days_since_last_ban,
-                            number_of_game_bans: ban.number_of_game_bans,
-                            // economy_ban: ban.economy_ban.clone(),
-                        })
-                        .collect();
-
-                    Some(bans)
-                }
-                // The reply was not in the expected format, probably just "{}" because of an private profile
-                Err(_) => Some(Vec::new()),
-            }
+    let reply = match get(url)
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(|response| response.json::<Envelope>())
+    {
+        Ok(reply) => reply,
+        Err(error) => {
+            log::debug!("Could not fetch Steam bans: {}", error.without_url());
+            return None;
         }
-        Err(e) => {
-            log::error!("Error: {}", e);
-            None
-        }
-    }
+    };
+    Some(
+        reply
+            .players
+            .into_iter()
+            .filter_map(|ban| {
+                Some(SteamPlayerBan {
+                    steamid: SteamID::parse_steamid64(&ban.steamid)?,
+                    community_banned: ban.community_banned,
+                    vac_banned: ban.vac_banned,
+                    number_of_vac_bans: ban.number_of_vac_bans,
+                    days_since_last_ban: ban.days_since_last_ban,
+                    number_of_game_bans: ban.number_of_game_bans,
+                })
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

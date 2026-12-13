@@ -116,7 +116,7 @@ fn load_playtime(conn: &mut SqliteConnection, id: i64) -> QueryResult<Tf2PlayMin
     })
 }
 
-fn load_steam_bans(
+pub(crate) fn load_steam_bans(
     conn: &mut SqliteConnection,
     steamid: SteamID,
 ) -> QueryResult<Option<SteamPlayerBan>> {
@@ -148,12 +148,18 @@ fn load_comments(
     id: i64,
     account: Option<&Account>,
 ) -> QueryResult<Option<Vec<SteamProfileComment>>> {
-    let rows = queries::get_active_comments_for_account(conn, id)?;
-    if rows.is_empty() && !account.is_some_and(|account| account.comments_fetched.is_some()) {
+    let comments = load_cached_comments(conn, id)?;
+    if comments.is_empty() && !account.is_some_and(|account| account.comments_fetched.is_some()) {
         return Ok(None);
     }
+    Ok(Some(comments))
+}
 
-    let comments = rows
+pub(crate) fn load_cached_comments(
+    conn: &mut SqliteConnection,
+    id: i64,
+) -> QueryResult<Vec<SteamProfileComment>> {
+    Ok(queries::get_active_comments_for_account(conn, id)?
         .into_iter()
         .map(|comment| SteamProfileComment {
             steamid: SteamID::from_u64(comment.writer_steam_id as u64),
@@ -161,8 +167,7 @@ fn load_comments(
             avatar_thumb: comment.writer_avatar_thumb,
             comment: comment.comment,
         })
-        .collect();
-    Ok(Some(comments))
+        .collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

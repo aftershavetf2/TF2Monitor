@@ -1,5 +1,5 @@
 use super::{
-    SteamApi, SteamApiPlayer, SteamProfileComment,
+    SteamApi, SteamApiPlayer, SteamPlayerBan, SteamProfileComment,
     get_steam_comments::{CommentsFetchError, get_steam_profile_comments},
 };
 use crate::config::{
@@ -9,13 +9,18 @@ use crate::config::{
     STEAMAPI_RETRY_DELAY,
 };
 use crate::db::connection::DbPool;
-use crate::db::entities::{Game, NewAccount, NewComment, NewFriendship, NewPlaytime};
+use crate::db::entities::{
+    Account, Game, NewAccount, NewComment, NewFriendship, NewPlaytime, NewSteamBan,
+};
 use crate::db::queries;
 use crate::{
     appbus::AppBus,
     models::{
         app_settings::AppSettings,
-        player_profile::{FetchStatus, PlayerProfile, ProfileCommentsError, ProfileEvent},
+        player_profile::{
+            FetchStatus, PlayerProfile, ProfileCommentsError, ProfileEvent, load_cached_comments,
+            load_steam_bans,
+        },
         steamid::SteamID,
     },
     tf2::{
@@ -151,9 +156,9 @@ impl SteamApiThread {
         let mut lobby = self.shared_lobby.get();
         self.include_requested_profiles(&mut lobby, &requested);
         self.fetch_summaries(&lobby);
-        self.fetch_steam_bans(&lobby);
+        self.fetch_steam_bans(&lobby, SteamApi::get_bans);
         self.fetch_friends(&lobby);
-        self.fetch_playtimes(&lobby);
+        self.fetch_playtimes(&lobby, SteamApi::get_tf2_play_minutes);
         self.fetch_comments(&lobby, get_steam_profile_comments);
         self.approximate_account_ages(&lobby);
         self.update_profile_fetch_statuses(requested);
@@ -300,71 +305,71 @@ impl SteamApiThread {
                 player.name
             );
         }
-        let summary = PlayerSteamInfo {
-            steamid,
-            public_profile: account.public_profile,
-            avatar_thumb: account.avatar_thumb_url,
-            avatar_full: account.avatar_full_url,
-            account_age: account
-                .created_date
-                .map(|seconds| Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH)),
-        };
-        self.send(SteamApiMsg::PlayerSummary(summary));
+        self.send(SteamApiMsg::PlayerSummary(account_summary(
+            steamid, account,
+        )));
         !is_outdated
     }
 
     fn apply_live_summary(&mut self, lobby: &Lobby, info: SteamApiPlayer) {
-        let Some(steamid) = SteamID::from_u64_string(&info.steamid) else {
+        let Some(steamid) = SteamID::parse_steamid64(&info.steamid) else {
             return;
         };
         let account_age = info.get_account_age();
-        let name = if info.personaname.is_empty() {
-            lobby.get_player(None, Some(steamid)).map_or_else(
-                || steamid.to_u64().to_string(),
-                |player| player.name.clone(),
-            )
-        } else {
-            info.personaname
-        };
         let summary = PlayerSteamInfo {
             steamid,
             public_profile: matches!(info.communityvisibilitystate, 3),
-            avatar_thumb: info.avatar,
-            avatar_full: info.avatarfull,
+            avatar_thumb: info.avatar.trim().to_owned(),
+            avatar_full: info.avatarfull.trim().to_owned(),
             account_age,
         };
-        self.send(SteamApiMsg::PlayerSummary(summary.clone()));
-        self.save_summary(summary, name);
+        if let Some(summary) = self.save_summary(lobby, summary, info.personaname) {
+            self.send(SteamApiMsg::PlayerSummary(summary));
+        }
     }
 
-    fn save_summary(&self, summary: PlayerSteamInfo, name: String) {
-        let Ok(mut conn) = self.db.get() else {
-            return;
-        };
+    fn save_summary(
+        &self,
+        lobby: &Lobby,
+        summary: PlayerSteamInfo,
+        name: String,
+    ) -> Option<PlayerSteamInfo> {
+        let mut conn = self.db.get().ok()?;
         let steamid = summary.steamid;
-        let new_account = NewAccount {
-            steam_id: steamid.to_u64() as i64,
-            name,
-            created_date: summary.account_age.map(|timestamp| timestamp.as_second()),
-            avatar_thumb_url: summary.avatar_thumb,
-            avatar_full_url: summary.avatar_full,
-            public_profile: summary.public_profile,
-            last_updated: Timestamp::now().as_second(),
-            friends_fetched: None,
-            comments_fetched: None,
-            playtimes_fetched: None,
-            steam_bans_last_fetched: None,
-        };
-        if let Err(error) = self.persisted(steamid, queries::upsert_account(&mut conn, new_account))
-        {
-            log::error!("Failed to persist account {}: {error}", steamid.to_u64());
+        let result = conn.immediate_transaction(|conn| {
+            let name = if name.trim().is_empty() {
+                summary_fallback_name(conn, lobby, steamid)?
+            } else {
+                name
+            };
+            let new_account = NewAccount {
+                steam_id: steamid.to_u64() as i64,
+                name,
+                created_date: summary.account_age.map(|timestamp| timestamp.as_second()),
+                avatar_thumb_url: summary.avatar_thumb,
+                avatar_full_url: summary.avatar_full,
+                public_profile: summary.public_profile,
+                last_updated: Timestamp::now().as_second(),
+                friends_fetched: None,
+                comments_fetched: None,
+                playtimes_fetched: None,
+                steam_bans_last_fetched: None,
+            };
+            queries::upsert_account(conn, new_account)
+        });
+        match self.persisted(steamid, result) {
+            Ok(account) => Some(account_summary(steamid, account)),
+            Err(error) => {
+                log::error!("Failed to persist account {}: {error}", steamid.to_u64());
+                None
+            }
         }
     }
 
     fn fetch_friends(&mut self, lobby: &Lobby) {
         let current_time = Timestamp::now().as_second();
         for player in self.get_players_without_friends(lobby) {
-            if player.steam_info.is_none() || self.send_cached_friends(player, current_time) {
+            if self.send_cached_friends(player, current_time) || player.steam_info.is_none() {
                 continue;
             }
 
@@ -372,6 +377,9 @@ impl SteamApiThread {
             if let Some(friends) = self.steam_api.get_friendlist(player.steamid) {
                 self.send_live_friends(player.steamid, &friends);
                 self.save_friends(lobby, player.steamid, &friends);
+            } else {
+                // Finish this lookup in memory without marking the cache as refreshed.
+                self.send_live_friends(player.steamid, &HashSet::new());
             }
         }
     }
@@ -405,9 +413,11 @@ impl SteamApiThread {
 
     fn send_live_friends(&mut self, steamid: SteamID, friends: &HashSet<SteamID>) {
         // Keep known relationships visible if the live profile no longer lists them.
-        let mut display_friends = match self.db.get() {
-            Ok(mut conn) => load_cached_friend_ids(&mut conn, steamid).unwrap_or_default(),
-            Err(_) => HashSet::new(),
+        let Ok(mut conn) = self.db.get() else {
+            return;
+        };
+        let Ok(mut display_friends) = load_cached_friend_ids(&mut conn, steamid) else {
+            return;
         };
         display_friends.extend(friends.iter().copied());
         self.send(SteamApiMsg::FriendsList(steamid, display_friends));
@@ -422,6 +432,7 @@ impl SteamApiThread {
         for &friend_steamid in friends {
             let friend_name = lobby
                 .get_player(None, Some(friend_steamid))
+                .filter(|player| !player.name.trim().is_empty())
                 .map(|player| player.name.clone())
                 .unwrap_or_else(|| String::from("Unknown"));
             let friendship = NewFriendship {
@@ -452,34 +463,43 @@ impl SteamApiThread {
         }
     }
 
-    fn fetch_playtimes(&mut self, lobby: &Lobby) {
+    fn fetch_playtimes(
+        &mut self,
+        lobby: &Lobby,
+        mut fetch: impl FnMut(&SteamApi, SteamID) -> Option<u32>,
+    ) {
         let players = self.get_players_without_playtime(lobby);
         let current_time = Timestamp::now().as_second();
 
         for player in players {
-            if self.send_cached_playtime(player, current_time) {
+            let cached = self.send_cached_playtime(player, current_time);
+            if cached == Some(true) {
                 continue;
             }
 
             let steamid = player.steamid;
             log::info!("Fetching playtime for {}", player.name);
-            let playtime = self.steam_api.get_tf2_play_minutes(steamid);
-            self.send(SteamApiMsg::Tf2Playtime(steamid, playtime.clone()));
-            self.save_playtime(steamid, playtime);
+            if let Some(minutes) = fetch(&self.steam_api, steamid) {
+                self.send(SteamApiMsg::Tf2Playtime(
+                    steamid,
+                    Tf2PlayMinutes::PlayMinutes(minutes),
+                ));
+                self.save_playtime(steamid, minutes);
+            } else if cached.is_none() {
+                self.send(SteamApiMsg::Tf2Playtime(steamid, Tf2PlayMinutes::Unknown));
+            }
         }
     }
 
-    /// Sends cached playtime and returns whether it can be used without a live fetch.
-    fn send_cached_playtime(&mut self, player: &Player, current_time: i64) -> bool {
-        let Ok(mut conn) = self.db.get() else {
-            return false;
-        };
+    /// Sends cached playtime if available and returns whether it is fresh.
+    fn send_cached_playtime(&mut self, player: &Player, current_time: i64) -> Option<bool> {
+        let mut conn = self.db.get().ok()?;
         let steamid = player.steamid;
         let name = &player.name;
         let id = steamid.to_u64();
         let Ok(Some(record)) = queries::get_playtime(&mut conn, id as i64, Game::Tf2) else {
             log::info!("No playtime found in database for {name}, will fetch from API");
-            return false;
+            return None;
         };
         let playtime = match record.play_minutes {
             Some(minutes) => {
@@ -517,15 +537,10 @@ impl SteamApiThread {
             log::info!("Using cached playtime from database for {name}");
         }
         self.send(SteamApiMsg::Tf2Playtime(steamid, playtime));
-        !should_refresh
+        Some(!should_refresh)
     }
 
-    fn save_playtime(&self, steamid: SteamID, playtime: Tf2PlayMinutes) {
-        let play_minutes = match playtime {
-            Tf2PlayMinutes::PlayMinutes(minutes) => Some(i64::from(minutes)),
-            Tf2PlayMinutes::Unknown => None,
-            Tf2PlayMinutes::Loading => return,
-        };
+    fn save_playtime(&self, steamid: SteamID, minutes: u32) {
         let Ok(mut conn) = self.db.get() else {
             return;
         };
@@ -534,89 +549,77 @@ impl SteamApiThread {
         let new_playtime = NewPlaytime {
             steam_id: id as i64,
             game: Game::Tf2,
-            play_minutes,
+            play_minutes: Some(i64::from(minutes)),
             last_updated: current_time,
         };
 
-        if let Err(error) =
-            self.persisted(steamid, queries::upsert_playtime(&mut conn, new_playtime))
-        {
+        let result = conn.transaction(|conn| {
+            queries::upsert_playtime(conn, new_playtime)?;
+            queries::update_account_playtimes_fetched(conn, id as i64, current_time)
+        });
+        if let Err(error) = self.persisted(steamid, result) {
             log::error!("Failed to persist playtime for {id}: {error}");
-        }
-
-        if let Err(error) = self.persisted(
-            steamid,
-            queries::update_account_playtimes_fetched(&mut conn, id as i64, current_time),
-        ) {
-            log::error!("Failed to update playtimes_fetched for {id}: {error}");
-        } else if play_minutes.is_none() {
-            log::info!("Updated playtimes_fetched timestamp for {id} (Unknown playtime)");
         } else {
             log::info!("Updated playtimes_fetched timestamp for {id}");
         }
     }
 
-    fn fetch_steam_bans(&mut self, lobby: &Lobby) {
-        let mut bans_to_fetch = Vec::new();
-
-        for player in lobby.players.iter() {
-            if player.steam_bans.is_none() {
-                // Bulk fetch from Steam API below
-                bans_to_fetch.push(player.steamid);
-            }
-        }
-
-        if bans_to_fetch.is_empty() {
+    fn fetch_steam_bans(
+        &mut self,
+        lobby: &Lobby,
+        fetch: impl FnOnce(&SteamApi, Vec<SteamID>) -> Option<Vec<SteamPlayerBan>>,
+    ) {
+        let ids: Vec<_> = lobby
+            .players
+            .iter()
+            .filter(|player| player.steam_bans.is_none())
+            .map(|player| player.steamid)
+            .collect();
+        if ids.is_empty() {
             return;
         }
-        if let Some(bans) = self.steam_api.get_bans(bans_to_fetch) {
-            let current_time = Timestamp::now().as_second();
 
-            for ban in bans {
-                // Send to lobby
-                self.send(SteamApiMsg::SteamBans(ban.steamid, ban.clone()));
-
-                // Persist to database
-                if let Ok(mut conn) = self.db.get() {
-                    use crate::db::entities::NewSteamBan;
-
-                    let new_ban = NewSteamBan {
-                        steam_id: ban.steamid.to_u64() as i64,
-                        community_banned: ban.community_banned,
-                        vac_banned: ban.vac_banned,
-                        number_of_vac_bans: ban.number_of_vac_bans as i32,
-                        days_since_last_ban: ban.days_since_last_ban as i32,
-                        number_of_game_bans: ban.number_of_game_bans as i32,
-                        economy_ban: String::from("none"), // Default value, Steam API doesn't provide this in our struct
-                    };
-
-                    if let Err(e) =
-                        self.persisted(ban.steamid, queries::upsert_steam_bans(&mut conn, &new_ban))
-                    {
-                        log::error!(
-                            "Failed to persist steam bans for {}: {}",
-                            ban.steamid.to_u64(),
-                            e
-                        );
-                    } else {
-                        // Update the steam_bans_last_fetched timestamp for this account
-                        if let Err(e) = self.persisted(
-                            ban.steamid,
-                            queries::update_steam_bans_last_fetched(
-                                &mut conn,
-                                ban.steamid.to_u64() as i64,
-                                current_time,
-                            ),
-                        ) {
-                            log::debug!(
-                                "Failed to update steam_bans_last_fetched for {}: {}",
-                                ban.steamid.to_u64(),
-                                e
-                            );
-                        }
-                    }
-                }
+        let mut live: HashMap<_, _> = fetch(&self.steam_api, ids.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ban| (ban.steamid, ban))
+            .collect();
+        let current_time = Timestamp::now().as_second();
+        for steamid in ids {
+            if let Some(ban) = live.remove(&steamid) {
+                self.save_steam_bans(&ban, current_time);
+                self.send(SteamApiMsg::SteamBans(steamid, ban));
+            } else if let Some(ban) = self.cached_steam_bans(steamid) {
+                self.send(SteamApiMsg::SteamBans(steamid, ban));
             }
+        }
+    }
+
+    fn cached_steam_bans(&self, steamid: SteamID) -> Option<SteamPlayerBan> {
+        let mut conn = self.db.get().ok()?;
+        load_steam_bans(&mut conn, steamid).ok().flatten()
+    }
+
+    fn save_steam_bans(&self, ban: &SteamPlayerBan, current_time: i64) {
+        let Ok(mut conn) = self.db.get() else {
+            return;
+        };
+        let id = ban.steamid.to_u64() as i64;
+        let new_ban = NewSteamBan {
+            steam_id: id,
+            community_banned: ban.community_banned,
+            vac_banned: ban.vac_banned,
+            number_of_vac_bans: ban.number_of_vac_bans as i32,
+            days_since_last_ban: ban.days_since_last_ban as i32,
+            number_of_game_bans: ban.number_of_game_bans as i32,
+            economy_ban: "none".into(),
+        };
+        let result = conn.transaction(|conn| {
+            queries::upsert_steam_bans(conn, &new_ban)?;
+            queries::update_steam_bans_last_fetched(conn, id, current_time)
+        });
+        if let Err(error) = self.persisted(ban.steamid, result) {
+            log::error!("Failed to persist Steam bans for {id}: {error}");
         }
     }
 
@@ -751,18 +754,9 @@ impl SteamApiThread {
         };
         let steamid = player.steamid;
         let id = steamid.to_u64() as i64;
-        let Ok(rows) = queries::get_active_comments_for_account(&mut conn, id) else {
+        let Ok(comments) = load_cached_comments(&mut conn, id) else {
             return false;
         };
-        let comments: Vec<_> = rows
-            .into_iter()
-            .map(|comment| SteamProfileComment {
-                name: comment.writer_name,
-                avatar_thumb: comment.writer_avatar_thumb,
-                steamid: SteamID::from_u64(comment.writer_steam_id as u64),
-                comment: comment.comment,
-            })
-            .collect();
         let recent = queries::get_account_by_steam_id(&mut conn, id)
             .ok()
             .flatten()
@@ -807,20 +801,30 @@ impl SteamApiThread {
                     }
                 };
                 self.report_comments_error(steamid, Some(status));
-                // Mark the attempt complete in memory. The database keeps any cached comments.
-                self.send(SteamApiMsg::ProfileComments(steamid, Vec::new()));
+                self.send_comment_history(steamid);
                 return;
             }
         };
-        self.send(SteamApiMsg::ProfileComments(steamid, comments.clone()));
         let error = match self.save_comments(steamid, &comments) {
-            Ok(()) => None,
+            Ok(history) => {
+                self.send(SteamApiMsg::ProfileComments(steamid, history));
+                None
+            }
             Err(error) => {
                 log::error!("Could not save comments for {}: {error}", steamid.to_u64());
+                self.send_comment_history(steamid);
                 Some(ProfileCommentsError::CacheWrite)
             }
         };
         self.report_comments_error(steamid, error);
+    }
+
+    fn send_comment_history(&mut self, steamid: SteamID) {
+        if let Ok(mut conn) = self.db.get()
+            && let Ok(comments) = load_cached_comments(&mut conn, steamid.to_u64() as i64)
+        {
+            self.send(SteamApiMsg::ProfileComments(steamid, comments));
+        }
     }
 
     fn report_comments_error(&self, id: SteamID, error: Option<ProfileCommentsError>) {
@@ -835,7 +839,7 @@ impl SteamApiThread {
         &self,
         steamid: SteamID,
         comments: &[SteamProfileComment],
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Vec<SteamProfileComment>, Box<dyn std::error::Error>> {
         let mut conn = self.db.get()?;
         let id = steamid.to_u64() as i64;
         let current_time = Timestamp::now().as_second();
@@ -852,11 +856,43 @@ impl SteamApiThread {
                 };
                 queries::insert_comment(conn, new_comment)?;
             }
-            queries::update_account_comments_fetched(conn, id, current_time)
+            queries::update_account_comments_fetched(conn, id, current_time)?;
+            load_cached_comments(conn, id)
         });
-        self.persisted(steamid, result)?;
-        Ok(())
+        Ok(self.persisted(steamid, result)?)
     }
+}
+
+fn account_summary(steamid: SteamID, account: Account) -> PlayerSteamInfo {
+    PlayerSteamInfo {
+        steamid,
+        public_profile: account.public_profile,
+        avatar_thumb: account.avatar_thumb_url,
+        avatar_full: account.avatar_full_url,
+        account_age: account
+            .created_date
+            .map(|seconds| Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH)),
+    }
+}
+
+fn summary_fallback_name(
+    conn: &mut SqliteConnection,
+    lobby: &Lobby,
+    steamid: SteamID,
+) -> QueryResult<String> {
+    if let Some(account) = queries::get_account_by_steam_id(conn, steamid.to_u64() as i64)?
+        && !account.name.trim().is_empty()
+        && (account.last_updated > 0 || account.name_from_server)
+    {
+        return Ok(account.name);
+    }
+    Ok(lobby
+        .get_player(None, Some(steamid))
+        .filter(|player| !player.name.trim().is_empty())
+        .map_or_else(
+            || steamid.to_u64().to_string(),
+            |player| player.name.clone(),
+        ))
 }
 
 fn load_cached_friend_ids(
@@ -994,6 +1030,29 @@ mod profile_tests {
                 Some(Timestamp::from_second(50).unwrap())
             );
         }
+
+        worker.apply_live_summary(
+            &lobby,
+            SteamApiPlayer {
+                steamid: steamid.to_u64().to_string(),
+                personaname: String::new(),
+                communityvisibilitystate: 1,
+                avatar: String::new(),
+                avatarfull: String::new(),
+                timecreated: None,
+            },
+        );
+        let SteamApiMsg::PlayerSummary(summary) = messages.try_recv().unwrap() else {
+            panic!("Expected a private player summary");
+        };
+        assert!(!summary.public_profile);
+        assert_eq!(summary.avatar_thumb, "thumb.png");
+        assert_eq!(summary.avatar_full, "full.png");
+        assert_eq!(summary.account_age.unwrap().as_second(), 50);
+
+        let profile = PlayerProfile::load(&mut app.db.get().unwrap(), steamid).unwrap();
+        assert_eq!(profile.name, "Lobby player");
+        assert_eq!(profile.steam_info.unwrap().account_age, summary.account_age);
     }
 
     #[test]
@@ -1028,7 +1087,16 @@ mod profile_tests {
 
         assert!(worker.send_cached_friends(&player, expiry));
         assert!(!worker.send_cached_friends(&player, expiry + 1));
-        for _ in 0..2 {
+        let empty_friends = HashSet::new();
+        worker.send_live_friends(steamid, &empty_friends);
+        worker.save_friends(&app.shared_lobby.get(), steamid, &empty_friends);
+        assert_eq!(
+            PlayerProfile::load(&mut app.db.get().unwrap(), steamid)
+                .unwrap()
+                .friends,
+            Some(HashSet::from([friend]))
+        );
+        for _ in 0..3 {
             assert!(
                 matches!(messages.try_recv().unwrap(), SteamApiMsg::FriendsList(id, friends)
                 if id == steamid && friends == HashSet::from([friend]))
@@ -1037,40 +1105,131 @@ mod profile_tests {
     }
 
     #[test]
-    fn cached_playtime_is_sent_even_when_it_needs_refresh() {
+    fn missing_playtime_refresh_preserves_cached_minutes_and_timestamp() {
         let app = test_app();
         let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
         seed_account(&app, steamid, "Profile");
         let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
-        let player = Player {
+        let mut lobby = app.shared_lobby.get();
+        lobby.players.push(Player {
             steamid,
             ..Default::default()
-        };
+        });
         let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
         let fetched_at = 100;
         let expiry = fetched_at + DB_CACHE_TTL_PLAYTIME_SECONDS;
 
-        worker.save_playtime(steamid, Tf2PlayMinutes::Loading);
-        assert!(!worker.send_cached_playtime(&player, expiry));
+        assert_eq!(worker.send_cached_playtime(&lobby.players[0], expiry), None);
         assert!(messages.try_recv().is_err());
 
-        for playtime in [Tf2PlayMinutes::PlayMinutes(600), Tf2PlayMinutes::Unknown] {
-            worker.save_playtime(steamid, playtime.clone());
-            queries::update_account_playtimes_fetched(
-                &mut app.db.get().unwrap(),
-                steamid.to_u64() as i64,
-                fetched_at,
+        worker.save_playtime(steamid, 600);
+        let id = steamid.to_u64() as i64;
+        queries::update_account_playtimes_fetched(&mut app.db.get().unwrap(), id, fetched_at)
+            .unwrap();
+        assert_eq!(
+            worker.send_cached_playtime(&lobby.players[0], expiry),
+            Some(true)
+        );
+        let mut requests = Vec::new();
+        worker.fetch_playtimes(&lobby, |_, id| {
+            requests.push(id);
+            None
+        });
+        assert_eq!(requests, [steamid]);
+        for _ in 0..2 {
+            assert!(matches!(
+                messages.try_recv().unwrap(),
+                SteamApiMsg::Tf2Playtime(id, Tf2PlayMinutes::PlayMinutes(600)) if id == steamid
+            ));
+        }
+        assert!(messages.try_recv().is_err());
+        let mut conn = app.db.get().unwrap();
+        let account = queries::get_account_by_steam_id(&mut conn, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.playtimes_fetched, Some(fetched_at));
+        assert_eq!(
+            PlayerProfile::load(&mut conn, steamid).unwrap().playtime,
+            Tf2PlayMinutes::PlayMinutes(600)
+        );
+    }
+
+    #[test]
+    fn empty_or_private_comments_keep_saved_history_visible() {
+        let app = test_app();
+        let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        worker
+            .save_comments(
+                steamid,
+                &[SteamProfileComment {
+                    steamid,
+                    name: "Author".into(),
+                    avatar_thumb: "avatar.png".into(),
+                    comment: "Cached comment".into(),
+                }],
             )
             .unwrap();
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
 
-            assert!(worker.send_cached_playtime(&player, expiry));
-            assert!(!worker.send_cached_playtime(&player, expiry + 1));
-            for _ in 0..2 {
-                assert!(matches!(
-                    messages.try_recv().unwrap(),
-                    SteamApiMsg::Tf2Playtime(id, cached) if id == steamid && cached == playtime
-                ));
-            }
+        for result in [Ok(Vec::new()), Err(CommentsFetchError::PrivateProfile)] {
+            worker.handle_comments_result(steamid, result);
+            assert!(matches!(
+                messages.try_recv().unwrap(),
+                SteamApiMsg::ProfileComments(id, comments)
+                    if id == steamid && comments.len() == 1 && comments[0].comment == "Cached comment"
+            ));
+        }
+        let mut conn = app.db.get().unwrap();
+        assert_eq!(
+            load_cached_comments(&mut conn, steamid.to_u64() as i64)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn omitted_steam_bans_use_the_cache_but_complete_replies_can_update_it() {
+        let app = test_app();
+        let steamid = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        let mut lobby = app.shared_lobby.get();
+        lobby.players.push(Player {
+            steamid,
+            ..Default::default()
+        });
+        let no_bans = SteamPlayerBan {
+            steamid,
+            community_banned: false,
+            vac_banned: false,
+            number_of_vac_bans: 0,
+            days_since_last_ban: 0,
+            number_of_game_bans: 0,
+        };
+        worker.save_steam_bans(
+            &SteamPlayerBan {
+                number_of_game_bans: 1,
+                ..no_bans.clone()
+            },
+            100,
+        );
+        let mut messages = app.bus.lock().unwrap().steamapi_bus.add_rx();
+
+        for (reply, expected) in [(None, 1), (Some(Vec::new()), 1), (Some(vec![no_bans]), 0)] {
+            worker.fetch_steam_bans(&lobby, |_, _| reply);
+            assert!(matches!(
+                messages.try_recv().unwrap(),
+                SteamApiMsg::SteamBans(id, ban)
+                    if id == steamid && ban.number_of_game_bans == expected
+            ));
+            assert_eq!(
+                worker
+                    .cached_steam_bans(steamid)
+                    .unwrap()
+                    .number_of_game_bans,
+                expected
+            );
         }
     }
 

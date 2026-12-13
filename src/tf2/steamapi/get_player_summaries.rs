@@ -28,7 +28,7 @@ pub fn get_player_summaries(
         steam_api_key, steamids
     );
 
-    let response = get(&url)?;
+    let response = get(&url)?.error_for_status()?;
     let players = response.json::<GetPlayerSummariesApiResponse>()?;
 
     Ok(players.response.players)
