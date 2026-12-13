@@ -2,14 +2,13 @@ use super::{add_player_dialog, theme};
 use crate::{
     db::{
         connection::DbPool,
-        entities::Account,
-        queries::{get_all_accounts, get_manually_added_player_ids},
+        queries::{get_account_names, get_manually_added_player_ids},
     },
     models::{AppWin, player_markings::MarkingsSnapshot, steamid::SteamID},
-    tf2bd::models::PlayerAttribute,
+    tf2bd::{models::PlayerAttribute, player_lists::PlayerLists},
 };
 use eframe::egui::{self, Grid, ScrollArea, TextEdit, Ui};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 const PAGE_SIZE: usize = 50;
 
@@ -21,6 +20,84 @@ const PLAYER_DATABASE_FILTERS: [PlayerAttribute; 6] = [
     PlayerAttribute::Exploiter,
     PlayerAttribute::Cool,
 ];
+
+#[derive(Default)]
+pub(crate) struct PlayerDatabaseCache {
+    database: Option<Result<DatabasePlayers, String>>,
+    database_dirty: bool,
+    markings: Option<Arc<MarkingsSnapshot>>,
+    players: Vec<DatabasePlayer>,
+    filtered: Option<FilteredPlayers>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DatabasePlayers {
+    accounts: Vec<(i64, String)>,
+    added_ids: Vec<u64>,
+}
+
+struct FilteredPlayers {
+    search: String,
+    flags: HashSet<PlayerAttribute>,
+    indices: Vec<usize>,
+}
+
+impl PlayerDatabaseCache {
+    pub(crate) fn invalidate_database(&mut self) {
+        self.database_dirty = true;
+    }
+
+    fn refresh(&mut self, db: &DbPool, markings: Arc<MarkingsSnapshot>) -> Result<(), &str> {
+        if self.database_dirty || self.database.is_none() {
+            self.database_dirty = false;
+            let database = load_database_players(db);
+            if self.database.as_ref() != Some(&database) {
+                self.database = Some(database);
+                self.markings = None;
+            }
+        }
+
+        if let Some(Ok(database)) = &self.database
+            && self
+                .markings
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &markings))
+        {
+            self.players =
+                merge_database_players(&database.accounts, &markings, &database.added_ids);
+            self.markings = Some(markings);
+            self.filtered = None;
+        }
+        match &self.database {
+            Some(Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn refresh_filter(&mut self, search: &str, flags: &HashSet<PlayerAttribute>) {
+        if self
+            .filtered
+            .as_ref()
+            .is_some_and(|filter| filter.search == search && filter.flags == *flags)
+        {
+            return;
+        }
+
+        let query = search.trim().to_ascii_lowercase();
+        let indices = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, player)| player_matches_filters(player, &query, flags))
+            .map(|(index, _)| index)
+            .collect();
+        self.filtered = Some(FilteredPlayers {
+            search: search.to_owned(),
+            flags: flags.clone(),
+            indices,
+        });
+    }
+}
 
 pub fn show_player_database_window(app_win: &mut AppWin, ctx: &egui::Context) {
     if !app_win.player_database_window_open {
@@ -48,61 +125,71 @@ pub fn show_player_database_window(app_win: &mut AppWin, ctx: &egui::Context) {
 
 fn show_player_database_content(ui: &mut Ui, app_win: &mut AppWin) {
     show_player_database_filters(ui, app_win);
-    let (accounts, added_ids) = match load_database_players(&app_win.db) {
-        Ok(players) => players,
-        Err(error) => {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-            return;
+    let cache = &mut app_win.player_database_cache;
+    if let Err(error) = cache.refresh(&app_win.db, app_win.markings.snapshot()) {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+        if ui.button("Retry").clicked() {
+            cache.invalidate_database();
         }
-    };
+        return;
+    }
 
-    let markings = app_win.markings.snapshot();
-    let players = merge_database_players(accounts, &markings, added_ids);
-    show_player_database_results(ui, app_win, &players);
+    cache.refresh_filter(
+        &app_win.player_database_search,
+        &app_win.player_database_filters,
+    );
+    if let Some(player) = show_player_database_results(
+        ui,
+        cache,
+        &mut app_win.player_database_page,
+        &app_win.tf2bd_lists,
+    ) {
+        app_win.open_player_details_window(player);
+    }
 }
 
-fn load_database_players(db: &DbPool) -> Result<(Vec<Account>, Vec<u64>), String> {
+fn load_database_players(db: &DbPool) -> Result<DatabasePlayers, String> {
     let mut conn = db
         .get()
         .map_err(|error| format!("Database error: {error}"))?;
-    let accounts =
-        get_all_accounts(&mut conn).map_err(|error| format!("Failed to load accounts: {error}"))?;
+    let accounts = get_account_names(&mut conn)
+        .map_err(|error| format!("Failed to load accounts: {error}"))?;
     let added_ids = get_manually_added_player_ids(&mut conn)
         .map_err(|error| format!("Failed to load manually added players: {error}"))?;
-    Ok((accounts, added_ids))
+    Ok(DatabasePlayers {
+        accounts,
+        added_ids,
+    })
 }
 
-struct DatabasePlayer<'a> {
+struct DatabasePlayer {
     steamid: SteamID,
     name: String,
-    flags: &'a [PlayerAttribute],
+    flags: Vec<PlayerAttribute>,
 }
 
 fn merge_database_players(
-    accounts: Vec<Account>,
+    accounts: &[(i64, String)],
     markings: &MarkingsSnapshot,
-    added_ids: Vec<u64>,
-) -> Vec<DatabasePlayer<'_>> {
-    let mut included_ids: HashSet<_> = accounts
-        .iter()
-        .map(|account| account.steam_id as u64)
-        .collect();
+    added_ids: &[u64],
+) -> Vec<DatabasePlayer> {
+    let mut included_ids: HashSet<_> = accounts.iter().map(|&(id, _)| id as u64).collect();
     let mut players: Vec<_> = accounts
-        .into_iter()
-        .map(|account| {
-            let id = account.steam_id as u64;
+        .iter()
+        .map(|(id, name)| {
+            let id = *id as u64;
             DatabasePlayer {
                 steamid: SteamID::from_u64(id),
-                name: account.name,
+                name: name.clone(),
                 flags: markings
                     .get(&id)
-                    .map_or(&[][..], |marking| marking.flags.as_slice()),
+                    .map_or_else(Vec::new, |marking| marking.flags.clone()),
             }
         })
         .collect();
 
     let cached_count = players.len();
-    for id in markings.keys().copied().chain(added_ids) {
+    for id in markings.keys().chain(added_ids).copied() {
         if !included_ids.insert(id) {
             continue;
         }
@@ -114,7 +201,7 @@ fn merge_database_players(
         players.push(DatabasePlayer {
             steamid: SteamID::from_u64(id),
             name,
-            flags: marking.map_or(&[][..], |marking| marking.flags.as_slice()),
+            flags: marking.map_or_else(Vec::new, |marking| marking.flags.clone()),
         });
     }
 
@@ -177,29 +264,30 @@ fn show_player_database_filters(ui: &mut Ui, app_win: &mut AppWin) {
     });
 }
 
-fn show_player_database_results(ui: &mut Ui, app_win: &mut AppWin, players: &[DatabasePlayer<'_>]) {
-    let total_count = players.len();
-    let filtered_players: Vec<_> = players
-        .iter()
-        .filter(|player| player_matches_filters(player, app_win))
-        .collect();
-
+fn show_player_database_results(
+    ui: &mut Ui,
+    cache: &PlayerDatabaseCache,
+    current_page: &mut usize,
+    lists: &PlayerLists,
+) -> Option<SteamID> {
+    let total_count = cache.players.len();
+    let filtered = &cache.filtered.as_ref()?.indices;
     ui.add_space(ui.spacing().item_spacing.y);
     theme::section_heading(ui, "Results");
 
-    let matching_count = filtered_players.len();
+    let matching_count = filtered.len();
     if matching_count == 0 {
-        app_win.player_database_page = 0;
+        *current_page = 0;
         ui.label(if total_count == 0 {
             "No players in the database."
         } else {
             "No players match your filters."
         });
-        return;
+        return None;
     }
 
     let page_count = matching_count.div_ceil(PAGE_SIZE);
-    let page = app_win.player_database_page.min(page_count - 1);
+    let page = (*current_page).min(page_count - 1);
     let start = page * PAGE_SIZE;
     let end = (start + PAGE_SIZE).min(matching_count);
     let first = start + 1;
@@ -213,16 +301,19 @@ fn show_player_database_results(ui: &mut Ui, app_win: &mut AppWin, players: &[Da
         |ui| ui.label(count),
         |ui| show_pagination(ui, page, page_count),
     );
-    app_win.player_database_page = selected_page;
-    show_player_grid(ui, app_win, page, &filtered_players[start..end]);
+    *current_page = selected_page;
+    let players = filtered[start..end]
+        .iter()
+        .map(|&index| &cache.players[index]);
+    show_player_grid(ui, page, players, lists)
 }
 
-fn show_player_grid(
+fn show_player_grid<'a>(
     ui: &mut Ui,
-    app_win: &mut AppWin,
     page: usize,
-    players: &[&DatabasePlayer<'_>],
-) {
+    players: impl Iterator<Item = &'a DatabasePlayer>,
+    lists: &PlayerLists,
+) -> Option<SteamID> {
     ScrollArea::both()
         .id_salt(("player_database_scroll", page))
         .auto_shrink([false, false])
@@ -246,33 +337,36 @@ fn show_player_grid(
                     ui.strong("Flags");
                     ui.end_row();
 
+                    let mut opened_player = None;
                     for player in players {
-                        show_player_row(ui, app_win, player);
+                        if show_player_row(ui, player, lists) {
+                            opened_player = Some(player.steamid);
+                        }
                     }
-                });
-        });
+                    opened_player
+                })
+                .inner
+        })
+        .inner
 }
 
-fn show_player_row(ui: &mut Ui, app_win: &mut AppWin, player: &DatabasePlayer<'_>) {
+fn show_player_row(ui: &mut Ui, player: &DatabasePlayer, lists: &PlayerLists) -> bool {
     let name = ui.add(egui::Label::new(&player.name).sense(egui::Sense::click()));
     let steam_id =
         ui.add(egui::Label::new(player.steamid.to_u64().to_string()).sense(egui::Sense::click()));
-    if name.double_clicked() || steam_id.double_clicked() {
-        app_win.open_player_details_window(player.steamid);
-    }
-
     ui.horizontal_wrapped(|ui| {
         for flag in PLAYER_DATABASE_FILTERS {
             if player.flags.contains(&flag) {
                 super::markings::add_flag(ui, flag);
             }
         }
-        if player.flags.is_empty() && !app_win.tf2bd_lists.has_match(player.steamid) {
+        if player.flags.is_empty() && !lists.has_match(player.steamid) {
             ui.weak("—");
         }
-        super::markings::add_tf2bd_badge(ui, player.steamid, &app_win.tf2bd_lists);
+        super::markings::add_tf2bd_badge(ui, player.steamid, lists);
     });
     ui.end_row();
+    name.double_clicked() || steam_id.double_clicked()
 }
 
 fn show_pagination(ui: &mut Ui, page: usize, page_count: usize) -> usize {
@@ -290,27 +384,97 @@ fn show_pagination(ui: &mut Ui, page: usize, page_count: usize) -> usize {
     page + usize::from(next) - usize::from(previous)
 }
 
-fn player_matches_filters(player: &DatabasePlayer<'_>, app_win: &AppWin) -> bool {
-    let search = app_win.player_database_search.trim();
+fn player_matches_filters(
+    player: &DatabasePlayer,
+    search: &str,
+    flags: &HashSet<PlayerAttribute>,
+) -> bool {
     if !search.is_empty()
-        && !player
-            .name
-            .to_ascii_lowercase()
-            .contains(&search.to_ascii_lowercase())
+        && !player.name.to_ascii_lowercase().contains(search)
         && !player.steamid.to_u64().to_string().contains(search)
     {
         return false;
     }
-    app_win
-        .player_database_filters
-        .iter()
-        .all(|flag| player.flags.contains(flag))
+    flags.iter().all(|flag| player.flags.contains(flag))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::player_profile::{seed_account, test_app};
+
+    #[test]
+    fn player_database_reuses_rows_and_filters_until_their_inputs_change() {
+        use crate::models::player_profile::ProfileEvent;
+
+        let mut app = test_app();
+        let alice = SteamID::from_u64(76561197960265729);
+        let bob = SteamID::from_u64(76561197960265730);
+        seed_account(&app, alice, "Alice");
+
+        let refresh = |app: &mut AppWin| {
+            let cache = &mut app.player_database_cache;
+            cache.refresh(&app.db, app.markings.snapshot()).unwrap();
+            cache.refresh_filter(&app.player_database_search, &app.player_database_filters);
+        };
+        refresh(&mut app);
+        let cached_rows = app.player_database_cache.players.as_ptr();
+        let cached_matches = app
+            .player_database_cache
+            .filtered
+            .as_ref()
+            .unwrap()
+            .indices
+            .as_ptr();
+        seed_account(&app, bob, "Bob");
+        refresh(&mut app);
+        assert_eq!(app.player_database_cache.players.as_ptr(), cached_rows);
+        assert_eq!(
+            app.player_database_cache
+                .filtered
+                .as_ref()
+                .unwrap()
+                .indices
+                .as_ptr(),
+            cached_matches
+        );
+        assert_eq!(app.player_database_cache.players.len(), 1);
+
+        app.player_database_search = "ALICE".into();
+        app.player_database_filters.insert(PlayerAttribute::Cool);
+        refresh(&mut app);
+        assert_eq!(app.player_database_cache.players.as_ptr(), cached_rows);
+        assert!(
+            app.player_database_cache
+                .filtered
+                .as_ref()
+                .unwrap()
+                .indices
+                .is_empty()
+        );
+        app.markings
+            .set_flag(alice, "Alice", PlayerAttribute::Cool, true)
+            .unwrap();
+        refresh(&mut app);
+        assert_eq!(
+            app.player_database_cache.filtered.as_ref().unwrap().indices,
+            [0]
+        );
+        assert_eq!(app.player_database_cache.players.len(), 1);
+
+        app.bus
+            .lock()
+            .unwrap()
+            .profile_events
+            .broadcast(ProfileEvent::Changed(bob));
+        app.get_latest_lobby();
+        refresh(&mut app);
+        assert_eq!(app.player_database_cache.players.len(), 2);
+        assert_eq!(
+            app.player_database_cache.filtered.as_ref().unwrap().indices,
+            [0]
+        );
+    }
 
     #[test]
     fn manually_added_ids_survive_reopening_and_merge_with_profiles_and_markings() {
@@ -340,7 +504,7 @@ mod tests {
 
         let app = test_app();
         let markings = app.markings.snapshot();
-        let players = merge_database_players(vec![], &markings, ids.clone());
+        let players = merge_database_players(&[], &markings, &ids);
         assert_eq!(players.len(), 1);
         assert_eq!(players[0].name, id.to_u64().to_string());
 
@@ -348,14 +512,14 @@ mod tests {
             .set_flag(id, "Offline Name", PlayerAttribute::Cool, true)
             .unwrap();
         let markings = app.markings.snapshot();
-        let players = merge_database_players(vec![], &markings, ids.clone());
+        let players = merge_database_players(&[], &markings, &ids);
         assert_eq!(players.len(), 1);
         assert_eq!(players[0].name, "Offline Name");
         assert_eq!(players[0].flags, [PlayerAttribute::Cool]);
 
         seed_account(&app, id, "Steam Name");
-        let accounts = get_all_accounts(&mut app.db.get().unwrap()).unwrap();
-        let players = merge_database_players(accounts, &markings, ids);
+        let accounts = get_account_names(&mut app.db.get().unwrap()).unwrap();
+        let players = merge_database_players(&accounts, &markings, &ids);
         assert_eq!(players.len(), 1);
         assert_eq!(players[0].name, "Steam Name");
         assert_eq!(players[0].flags, [PlayerAttribute::Cool]);
@@ -416,23 +580,23 @@ mod tests {
     fn flag_filter_requires_every_selected_flag() {
         use PlayerAttribute::{Cheater, Cool, Suspicious};
 
-        let mut app = test_app();
+        let mut flags = HashSet::new();
         let mut player = DatabasePlayer {
             steamid: SteamID::from_u64(76561197960265729),
             name: "Player".into(),
-            flags: &[],
+            flags: vec![],
         };
-        assert!(player_matches_filters(&player, &app));
+        assert!(player_matches_filters(&player, "", &flags));
 
-        app.player_database_filters.extend([Cheater, Suspicious]);
-        assert!(!player_matches_filters(&player, &app));
-        player.flags = &[Cheater];
-        assert!(!player_matches_filters(&player, &app));
-        player.flags = &[Suspicious];
-        assert!(!player_matches_filters(&player, &app));
-        player.flags = &[Cheater, Suspicious];
-        assert!(player_matches_filters(&player, &app));
-        player.flags = &[Cheater, Suspicious, Cool];
-        assert!(player_matches_filters(&player, &app));
+        flags.extend([Cheater, Suspicious]);
+        assert!(!player_matches_filters(&player, "", &flags));
+        player.flags = vec![Cheater];
+        assert!(!player_matches_filters(&player, "", &flags));
+        player.flags = vec![Suspicious];
+        assert!(!player_matches_filters(&player, "", &flags));
+        player.flags = vec![Cheater, Suspicious];
+        assert!(player_matches_filters(&player, "", &flags));
+        player.flags = vec![Cheater, Suspicious, Cool];
+        assert!(player_matches_filters(&player, "", &flags));
     }
 }

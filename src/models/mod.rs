@@ -8,7 +8,10 @@ use self::{app_settings::AppSettings, steamid::SteamID};
 use crate::{
     appbus::{AppBus, AppEventMsg},
     db::connection::DbPool,
-    gui::{overview_tab::OverviewState, tabs::Tab},
+    gui::{
+        db_statistics_window::DatabaseStatisticsCache, overview_tab::OverviewState,
+        player_database_window::PlayerDatabaseCache, tabs::Tab,
+    },
     tf2::lobby::{Lobby, shared_lobby::SharedLobby},
     tf2bd::models::PlayerAttribute,
 };
@@ -56,7 +59,9 @@ pub struct AppWin {
 
     // Database statistics window state
     pub db_statistics_window_open: bool,
+    pub(crate) db_statistics_cache: DatabaseStatisticsCache,
     pub player_database_window_open: bool,
+    pub(crate) player_database_cache: PlayerDatabaseCache,
     pub player_database_filters: HashSet<PlayerAttribute>,
     pub player_database_search: String,
     pub player_database_page: usize,
@@ -122,7 +127,9 @@ impl AppWin {
             temp_settings: None,
 
             db_statistics_window_open: false,
+            db_statistics_cache: Default::default(),
             player_database_window_open: false,
+            player_database_cache: Default::default(),
             player_database_filters: HashSet::new(),
             player_database_search: String::new(),
             player_database_page: 0,
@@ -220,6 +227,8 @@ impl AppWin {
                 }
                 player_profile::ProfileEvent::Changed(id) => {
                     self.profiles.borrow_mut().remove(&id);
+                    self.player_database_cache.invalidate_database();
+                    self.db_statistics_cache.invalidate_database();
                 }
                 player_profile::ProfileEvent::FetchStatus(id, status) => {
                     self.profile_status.insert(id, status);

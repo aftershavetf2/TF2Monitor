@@ -131,19 +131,19 @@ pub fn get_account_by_steam_id(
     Ok(result)
 }
 
-pub fn get_all_accounts(
-    conn: &mut SqliteConnection,
-) -> Result<Vec<Account>, diesel::result::Error> {
+pub fn get_account_names(conn: &mut SqliteConnection) -> QueryResult<Vec<(i64, String)>> {
     use account::dsl;
 
     account::table
+        .select((dsl::steam_id, dsl::name))
         .order((dsl::name.asc(), dsl::steam_id.asc()))
-        .load::<Account>(conn)
+        .load(conn)
 }
 
 pub fn get_manually_added_player_ids(conn: &mut SqliteConnection) -> QueryResult<Vec<u64>> {
     let ids = manually_added_players::table
         .select(manually_added_players::steam_id)
+        .order(manually_added_players::steam_id)
         .load::<i64>(conn)?;
     Ok(ids.into_iter().map(|id| id as u64).collect())
 }

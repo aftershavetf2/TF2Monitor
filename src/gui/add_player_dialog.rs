@@ -80,6 +80,7 @@ pub(super) fn show(app: &mut AppWin, ctx: &egui::Context) {
         return;
     };
     if let Some(steamid) = dialog.poll() {
+        app.player_database_cache.invalidate_database();
         app.open_player_details_window(steamid);
         return;
     }
@@ -309,6 +310,10 @@ mod tests {
         assert_eq!(app.open_player_details_windows, [id]);
         let ids = crate::db::queries::get_manually_added_player_ids(&mut app.db.get().unwrap());
         assert_eq!(ids.unwrap(), [id.to_u64()]);
+        let output = frame(&mut app, vec![]);
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, Shape::Text(text) if text.galley.text() == "Showing 1–1 of 1 players"
+        )));
     }
 
     #[test]
