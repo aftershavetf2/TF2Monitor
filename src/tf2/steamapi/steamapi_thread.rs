@@ -1167,6 +1167,44 @@ mod profile_tests {
     }
 
     #[test]
+    fn a_steam_summary_for_an_uncached_requested_profile_is_saved() {
+        let mut app = test_app();
+        let id = SteamID::from_u64(MIN_STEAMID64 + 1);
+        assert!(app.player_profile(id).unwrap().steam_info.is_none());
+        app.open_player_details_window(id);
+        app.get_latest_lobby();
+
+        let requested = app.bus.lock().unwrap().profile_requests.clone();
+        let mut worker = SteamApiThread::new(&app.app_settings, &app.bus, &app.db);
+        worker.sync_profile_requests(&requested);
+        let mut lobby = app.shared_lobby.get();
+        worker.include_requested_profiles(&mut lobby, &requested);
+        assert_eq!(lobby.players[0].steamid, id);
+        assert!(!worker.send_cached_summary(&lobby.players[0], Timestamp::now().as_second()));
+
+        worker.apply_live_summary(
+            &lobby,
+            SteamApiPlayer {
+                steamid: id.to_u64().to_string(),
+                personaname: "Fetched friend".into(),
+                communityvisibilitystate: 3,
+                avatar: String::new(),
+                avatarfull: String::new(),
+                timecreated: Some(50),
+            },
+        );
+
+        app.get_latest_lobby();
+        assert_eq!(app.player_profile(id).unwrap().name, "Fetched friend");
+        assert!(app.lobby.players.is_empty());
+        let account =
+            queries::get_account_by_steam_id(&mut app.db.get().unwrap(), id.to_u64() as i64)
+                .unwrap()
+                .unwrap();
+        assert_eq!(account.name, "Fetched friend");
+    }
+
+    #[test]
     fn profile_notifications_follow_successful_database_writes_only() {
         let app = test_app();
         let id = SteamID::from_u64(crate::models::steamid::MIN_STEAMID64 + 1);

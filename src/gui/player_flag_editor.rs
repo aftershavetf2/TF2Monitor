@@ -4,7 +4,7 @@ use crate::{
     tf2::lobby::Player,
     tf2bd::models::PlayerAttribute,
 };
-use eframe::egui::Ui;
+use eframe::egui::{self, Ui};
 
 pub fn add_player_flag_editor(app_win: &AppWin, ui: &mut Ui, player: &Player) {
     ui.heading("Flags:");
@@ -12,6 +12,7 @@ pub fn add_player_flag_editor(app_win: &AppWin, ui: &mut Ui, player: &Player) {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
     ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let player_attributes_to_show = vec![
             PlayerAttribute::Cool,
             PlayerAttribute::Cheater,

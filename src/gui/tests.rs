@@ -112,6 +112,106 @@ fn status_row_shows_tf2_log_and_rcon_state() {
 }
 
 #[test]
+fn clicking_an_uncached_friend_opens_and_requests_their_player_details() {
+    use crate::{
+        db::{entities::NewFriendship, queries},
+        models::{
+            player_profile::{seed_account, test_app},
+            steamid::{MIN_STEAMID64, SteamID},
+        },
+    };
+
+    let owner = SteamID::from_u64(MIN_STEAMID64 + 1);
+    let friend = SteamID::from_u64(MIN_STEAMID64 + 2);
+    for floating in [false, true] {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut app = test_app();
+        seed_account(&app, owner, "Profile owner");
+        queries::upsert_friendship(
+            &mut app.db.get().unwrap(),
+            NewFriendship {
+                steam_id: owner.to_u64() as i64,
+                friend_steam_id: friend.to_u64() as i64,
+                friend_name: "Uncached friend".into(),
+                friend_date: 100,
+                unfriend_date: None,
+            },
+        )
+        .unwrap();
+        app.selected_player = Some(owner);
+        if floating {
+            app.open_player_details_window(owner);
+        }
+
+        let frame = |app: &mut crate::models::AppWin, events| {
+            let mut raw = input(events, 1.0, false, false);
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 900.0)));
+            run_ui(&ctx, raw, |root| {
+                if !floating {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        super::player_details_panel::add_player_details_panel(app, ui);
+                    });
+                }
+                super::player_details_panel::show_player_details_windows(app, &ctx);
+            })
+        };
+        frame(&mut app, vec![]);
+        let text_position = |output: &egui::FullOutput, label: &str| {
+            text_shapes(output)
+                .find(|text| text.galley.text() == label)
+                .map(|text| text.pos + text.galley.size() / 2.0)
+                .unwrap_or_else(|| panic!("Missing {label}"))
+        };
+        let output = frame(&mut app, vec![]);
+        let summary = text_position(&output, &format!("SteamID64: {}", owner.to_u64()));
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(summary),
+                Event::MouseWheel {
+                    delta: egui::vec2(0.0, -900.0),
+                    unit: egui::MouseWheelUnit::Point,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let output = frame(&mut app, vec![]);
+        let header = text_position(&output, "Friends (1)");
+        assert!(header.y < text_position(&output, "Profile Comments").y);
+        frame(&mut app, pointer(header, true));
+        frame(&mut app, pointer(header, false));
+        let row = text_position(&frame(&mut app, vec![]), "Uncached friend");
+        frame(&mut app, pointer(row, true));
+        let output = frame(&mut app, pointer(row, false));
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .all(|command| { !matches!(command, egui::OutputCommand::OpenUrl(_)) })
+        );
+
+        let expected = if floating {
+            vec![owner, friend]
+        } else {
+            vec![friend]
+        };
+        assert_eq!(app.open_player_details_windows, expected);
+        assert_eq!(app.selected_player, Some(owner));
+        app.get_latest_lobby();
+        assert!(app.bus.lock().unwrap().profile_requests.contains(&friend));
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let id_label = format!("SteamID64: {}", friend.to_u64());
+        assert!(text_shapes(&output).any(|text| text.galley.text() == id_label));
+    }
+}
+
+#[test]
 fn kick_buttons_send_votes_only_for_the_current_player() {
     use crate::{
         models::{
@@ -640,6 +740,36 @@ fn native_and_menu_checkboxes_share_the_theme_frame() {
         .collect();
     let frame = theme::checkbox_frame(egui::Color32::WHITE);
     assert_eq!(frames, [(frame.fill, frame.stroke, frame.corner_radius); 2]);
+}
+
+#[test]
+fn player_flags_wrap_between_checkboxes_at_narrow_widths() {
+    let app = crate::models::player_profile::test_app();
+    let player = crate::tf2::lobby::Player::default();
+    let heights = |width| {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut raw = input(vec![], 1.0, false, false);
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0)));
+        let output = run_ui(&ctx, raw, |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                super::player_flag_editor::add_player_flag_editor(&app, ui, &player);
+            });
+        });
+        ["Cool", "Cheater", "Bot", "Suspicious", "Toxic", "Exploiter"].map(|label| {
+            let shape = text_shapes(&output)
+                .find(|text| text.galley.text() == label)
+                .unwrap_or_else(|| panic!("Missing flag label {label}"));
+            assert_eq!(shape.galley.rows.len(), 1, "{label}");
+            assert!(shape.pos.x + shape.galley.size().x <= width, "{label}");
+            shape.pos.y
+        })
+    };
+
+    let narrow = heights(240.0);
+    assert!(narrow[5] > narrow[0], "Checkboxes use multiple rows");
+    let wide = heights(700.0);
+    assert!(wide.iter().all(|y| (y - wide[0]).abs() < 1.0));
 }
 
 #[test]

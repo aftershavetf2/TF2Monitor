@@ -15,19 +15,22 @@ use eframe::egui::{self, Image, OpenUrl, ScrollArea, Ui, Vec2};
 pub fn add_player_details_panel(app_win: &mut AppWin, ui: &mut Ui) {
     ui.heading("Player Details");
 
-    let steamid = app_win.selected_player;
-    if steamid.is_none() {
+    let Some(steamid) = app_win.selected_player else {
         ui.centered_and_justified(|ui| {
             ui.label("Select a player to see their details.");
         });
         return;
-    }
+    };
 
-    ScrollArea::vertical()
+    let selected_friend = ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            add_player_details_for_steamid(app_win, ui, steamid.unwrap());
-        });
+            add_player_details_for_steamid(app_win, ui, steamid)
+        })
+        .inner;
+    if let Some(friend) = selected_friend {
+        open_friend_details(app_win, ui.ctx(), friend);
+    }
 }
 
 pub fn show_player_details_windows(app_win: &mut AppWin, ctx: &egui::Context) {
@@ -37,37 +40,59 @@ pub fn show_player_details_windows(app_win: &mut AppWin, ctx: &egui::Context) {
 
     let open_windows = app_win.open_player_details_windows.clone();
     let mut still_open = Vec::with_capacity(open_windows.len());
+    let mut selected_friend = None;
 
     for steamid in open_windows {
         let mut window_open = true;
         let window_title = player_window_title(app_win, steamid);
 
-        super::theme::window(ctx, window_title)
-            .id(egui::Id::unique((
-                "player_details_window",
-                steamid.to_u64(),
-            )))
+        let window = super::theme::window(ctx, window_title)
+            .id(player_details_window_id(steamid))
             .open(&mut window_open)
             .resizable(true)
-            .default_width(420.0)
+            .default_width(504.0)
             .default_height(640.0)
             .show(ctx, |ui| {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        add_player_details_for_steamid(app_win, ui, steamid);
-                    });
+                        add_player_details_for_steamid(app_win, ui, steamid)
+                    })
+                    .inner
             });
 
+        if let Some(friend) = window.and_then(|window| window.inner.flatten()) {
+            selected_friend = Some(friend);
+        }
         if window_open {
             still_open.push(steamid);
         }
     }
 
     app_win.open_player_details_windows = still_open;
+    if let Some(friend) = selected_friend {
+        open_friend_details(app_win, ctx, friend);
+    }
 }
 
-pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: SteamID) {
+fn player_details_window_id(steamid: SteamID) -> egui::Id {
+    egui::Id::unique(("player_details_window", steamid.to_u64()))
+}
+
+fn open_friend_details(app_win: &mut AppWin, ctx: &egui::Context, friend: SteamID) {
+    app_win.open_player_details_window(friend);
+    ctx.move_to_top(egui::LayerId::new(
+        egui::Order::Middle,
+        player_details_window_id(friend),
+    ));
+    ctx.request_repaint();
+}
+
+pub fn add_player_details_for_steamid(
+    app_win: &AppWin,
+    ui: &mut Ui,
+    steamid: SteamID,
+) -> Option<SteamID> {
     let profile = match app_win.player_profile(steamid) {
         Ok(profile) => profile,
         Err(error) => {
@@ -75,7 +100,7 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
                 ui.visuals().error_fg_color,
                 format!("Could not load the player profile from the local database. {error}"),
             );
-            return;
+            return None;
         }
     };
     let live = app_win.lobby.get_player(None, Some(steamid));
@@ -89,9 +114,6 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
     ui.add_space(8.0);
 
     add_profile_summary(player, ui, status);
-    if let Some(friends) = &profile.friends {
-        super::friend_list::show(ui, steamid, friends);
-    }
 
     ui.label("");
 
@@ -120,12 +142,18 @@ pub fn add_player_details_for_steamid(app_win: &AppWin, ui: &mut Ui, steamid: St
 
     ui.label("");
 
+    let selected_friend = profile
+        .friends
+        .as_ref()
+        .and_then(|friends| super::friend_list::show(ui, steamid, friends));
+
     add_player_comments(
         player,
         ui,
         status,
         app_win.profile_comments_errors.get(&steamid),
     );
+    selected_friend
 }
 
 fn prepare_display_player(

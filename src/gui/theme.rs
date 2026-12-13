@@ -34,7 +34,14 @@ pub(super) const SHORTCUT_SEPARATOR: Color32 = Color32::from_rgb(0xCC, 0xC4, 0xB
 pub const CONTROL: Color32 = Color32::from_gray(49);
 pub(super) const CHECKBOX_SIZE: f32 = 14.0;
 pub(super) const COLORED_CHECKBOX_SIZE: f32 = 18.0;
-const PLAYER_FLAG_TAG: &str = "tf2monitor_player_flag";
+const PLAYER_FLAG_CLASSES: [(PlayerAttribute, &str); 6] = [
+    (PlayerAttribute::Cool, "tf2monitor:flag_cool"),
+    (PlayerAttribute::Cheater, "tf2monitor:flag_cheater"),
+    (PlayerAttribute::Bot, "tf2monitor:flag_bot"),
+    (PlayerAttribute::Suspicious, "tf2monitor:flag_suspicious"),
+    (PlayerAttribute::Toxic, "tf2monitor:flag_toxic"),
+    (PlayerAttribute::Exploiter, "tf2monitor:flag_exploiter"),
+];
 const SECONDARY_BUTTON: ClassName = ClassName::from_static("tf2monitor:secondary_button");
 const TAB_BUTTON: ClassName = ClassName::from_static("tf2monitor:tab_button");
 pub(super) const CHECKMARK_SIZE: f32 = 8.0;
@@ -271,11 +278,16 @@ pub(super) fn flag_checkbox(
     attribute: PlayerAttribute,
 ) -> egui::Response {
     let (_, label) = player_attribute_description(attribute);
-    let info = egui::UiStackInfo::default().with_tag_value(PLAYER_FLAG_TAG, attribute);
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
-        ui.checkbox(checked, egui::RichText::new(label).color(Color32::WHITE))
-    })
-    .inner
+    // Allocate the checkbox in the parent layout so it can move the whole control to a new row.
+    let checkbox = egui::Checkbox::new(checked, egui::RichText::new(label).color(Color32::WHITE));
+    if let Some((_, class)) = PLAYER_FLAG_CLASSES
+        .into_iter()
+        .find(|(flag, _)| *flag == attribute)
+    {
+        ui.add(checkbox.with_class(class))
+    } else {
+        ui.add(checkbox)
+    }
 }
 
 struct WidgetTheme;
@@ -312,10 +324,9 @@ impl StyleProvider<CheckboxStyle> for WidgetTheme {
     fn style(&mut self, args: &StyleArgs<'_>) -> CheckboxStyle {
         let mut style: CheckboxStyle = DefaultStyle.style(args);
         let color = args.style.visuals.widgets.state(args.state).fg_stroke.color;
-        if let Some(&attribute) = args
-            .stack
-            .tags()
-            .get_downcast::<PlayerAttribute>(PLAYER_FLAG_TAG)
+        if let Some((attribute, _)) = PLAYER_FLAG_CLASSES
+            .into_iter()
+            .find(|&(_, class)| args.classes.has_class(class))
         {
             style.checkbox_size = COLORED_CHECKBOX_SIZE;
             (style.checkbox_frame, style.check_stroke) =

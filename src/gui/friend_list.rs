@@ -3,10 +3,14 @@ use eframe::egui::{self, Ui};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{borrow::Cow, collections::HashMap};
 
-pub(super) fn show(ui: &mut Ui, steamid: SteamID, friends: &HashMap<SteamID, KnownFriend>) {
+pub(super) fn show(
+    ui: &mut Ui,
+    steamid: SteamID,
+    friends: &HashMap<SteamID, KnownFriend>,
+) -> Option<SteamID> {
     if friends.is_empty() {
         ui.label("0 friends");
-        return;
+        return None;
     }
 
     egui::CollapsingHeader::new(format!("Friends ({})", friends.len()))
@@ -20,24 +24,35 @@ pub(super) fn show(ui: &mut Ui, steamid: SteamID, friends: &HashMap<SteamID, Kno
                     .then(a.name.cmp(&b.name))
                     .then(a_id.to_u64().cmp(&b_id.to_u64()))
             });
+            let mut selected = None;
             for (&id, friend) in rows {
-                show_friend(ui, id, friend);
+                if show_friend(ui, id, friend) {
+                    selected = Some(id);
+                }
             }
-        });
+            selected
+        })
+        .body_returned
+        .flatten()
 }
 
-fn show_friend(ui: &mut Ui, steamid: SteamID, friend: &KnownFriend) {
+fn show_friend(ui: &mut Ui, steamid: SteamID, friend: &KnownFriend) -> bool {
     ui.horizontal_wrapped(|ui| {
         let name = friend
             .name
             .as_deref()
             .map_or_else(|| Cow::Owned(steamid.to_u64().to_string()), Cow::Borrowed);
-        let link = ui.hyperlink_to(name, steamid.steam_community_url());
+        let link = ui.link(name);
+        let clicked = link.clicked();
         if let Some(at) = friend.removal_observed_at {
             let label = ui.weak("Former Friend");
             link.union(label).on_hover_text(removed_tooltip(at));
+        } else {
+            link.on_hover_text("Open Player Details");
         }
-    });
+        clicked
+    })
+    .inner
 }
 
 pub(super) fn removed_tooltip(observed_at: i64) -> String {
