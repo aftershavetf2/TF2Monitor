@@ -32,6 +32,7 @@ use crate::{
 };
 use diesel::{Connection, QueryResult, SqliteConnection};
 use jiff::Timestamp;
+use reqwest::StatusCode;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -694,47 +695,38 @@ impl SteamApiThread {
         let steamid = player.steamid.to_u64();
 
         let mut ids: Vec<SteamID> = Vec::new();
-        for id in 1..NEIGHBORHOOD_SIZE {
-            let id = steamid - id;
-            ids.push(SteamID::from_u64(id));
-
-            let id = steamid + id;
-            ids.push(SteamID::from_u64(id));
+        for offset in 1..NEIGHBORHOOD_SIZE {
+            ids.push(SteamID::from_u64(steamid - offset));
+            ids.push(SteamID::from_u64(steamid + offset));
         }
 
-        for _ in 0..5 {
-            let accounts = self.steam_api.get_player_summaries(ids.clone());
-            match accounts {
-                Ok(accounts) => {
-                    for account in accounts {
-                        if let Some(account_age) = account.get_account_age() {
-                            // Found a neighbor with public profile
-                            log::info!(
-                                "Found neighbor with public profile for {}: {}",
-                                player.name,
-                                account.steamid
-                            );
-                            self.send(SteamApiMsg::ApproxAccountAge(
-                                player.steamid,
-                                AccountAge::Approx(account_age),
-                            ));
-
-                            return;
-                        }
-                    }
-                }
-                Err(e) => log::error!("Error fetching player summaries: {}", e),
+        let age = match find_neighbor_account_age(
+            || self.steam_api.get_player_summaries(ids.clone()),
+            || sleep(STEAMAPI_RETRY_DELAY),
+        ) {
+            Ok(Some((neighbor, age))) => {
+                log::info!(
+                    "Found a creation date for a neighbor of {}: {neighbor}",
+                    player.name
+                );
+                AccountAge::Approx(age)
             }
-
-            sleep(STEAMAPI_RETRY_DELAY);
-        }
-
-        log::info!("No neighbors with public profile found for {}", player.name);
-
-        self.send(SteamApiMsg::ApproxAccountAge(
-            player.steamid,
-            AccountAge::Unknown,
-        ));
+            Ok(None) => {
+                log::info!(
+                    "No neighbors with a usable creation date found for {}",
+                    player.name
+                );
+                AccountAge::Unknown
+            }
+            Err(error) => {
+                log::error!(
+                    "Could not estimate account age for {}. {error}",
+                    player.name
+                );
+                AccountAge::Unknown
+            }
+        };
+        self.send(SteamApiMsg::ApproxAccountAge(player.steamid, age));
     }
 
     fn fetch_comments(
@@ -887,6 +879,45 @@ impl SteamApiThread {
     }
 }
 
+fn find_neighbor_account_age(
+    mut fetch: impl FnMut() -> Result<Vec<SteamApiPlayer>, reqwest::Error>,
+    mut wait_before_retry: impl FnMut(),
+) -> Result<Option<(String, Timestamp)>, reqwest::Error> {
+    const MAX_ATTEMPTS: usize = 5;
+    let mut attempt = 1;
+    loop {
+        match fetch() {
+            Ok(accounts) => {
+                return Ok(accounts.into_iter().find_map(|account| {
+                    account.get_account_age().map(|age| (account.steamid, age))
+                }));
+            }
+            Err(error) if attempt < MAX_ATTEMPTS && is_temporary_summary_error(&error) => {
+                log::warn!("Could not fetch neighboring Steam accounts. Will retry. {error}");
+                wait_before_retry();
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn is_temporary_summary_error(error: &reqwest::Error) -> bool {
+    error.is_timeout()
+        || error.is_connect()
+        || matches!(
+            error.status(),
+            Some(
+                StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::INTERNAL_SERVER_ERROR
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            )
+        )
+}
+
 fn account_summary(steamid: SteamID, account: Account) -> PlayerSteamInfo {
     PlayerSteamInfo {
         steamid,
@@ -956,6 +987,96 @@ fn reconcile_friendships(
 mod profile_tests {
     use super::*;
     use crate::models::player_profile::{FetchStatus, ProfileEvent, seed_account, test_app};
+
+    #[test]
+    fn account_age_lookup_stops_after_a_successful_response_without_dates() {
+        let mut requests = 0;
+        let age = find_neighbor_account_age(
+            || {
+                requests += 1;
+                let player = serde_json::from_str(
+                    r#"{"steamid":"76561197960265729","communityvisibilitystate":3}"#,
+                )
+                .unwrap();
+                Ok(vec![player])
+            },
+            || panic!("A successful response must not trigger a retry"),
+        )
+        .unwrap();
+        assert_eq!(requests, 1);
+        assert!(age.is_none());
+    }
+
+    #[test]
+    fn account_age_lookup_retries_temporary_errors_and_stops_on_forbidden() {
+        let mut responses = [
+            "503 Service Unavailable",
+            "429 Too Many Requests",
+            "403 Forbidden",
+        ]
+        .into_iter();
+        let mut waits = 0;
+        let error = find_neighbor_account_age(
+            || Err(summary_http_error(responses.next().unwrap())),
+            || waits += 1,
+        )
+        .unwrap_err();
+        assert_eq!(error.status(), Some(StatusCode::FORBIDDEN));
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn account_age_lookup_does_not_wait_after_the_last_attempt() {
+        let mut requests = 0;
+        let mut waits = 0;
+        let error = find_neighbor_account_age(
+            || {
+                requests += 1;
+                Err(summary_http_error("503 Service Unavailable"))
+            },
+            || waits += 1,
+        )
+        .unwrap_err();
+        assert_eq!(error.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(requests, 5);
+        assert_eq!(waits, 4);
+    }
+
+    fn summary_http_error(status: &str) -> reqwest::Error {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&stream);
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap()
+                .get(format!("http://{address}"))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap_err()
+                .without_url()
+        })
+    }
 
     #[test]
     fn open_database_profiles_become_fetch_targets_without_becoming_lobby_players() {

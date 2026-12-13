@@ -24,7 +24,7 @@ use crate::{
 };
 use jiff::Timestamp;
 use serde::Deserialize;
-use std::{collections::{HashMap, HashSet}, error::Error};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub enum SteamApiMsg {
@@ -87,7 +87,7 @@ impl SteamApi {
     pub fn get_player_summaries(
         &mut self,
         steamids: Vec<SteamID>,
-    ) -> Result<Vec<SteamApiPlayer>, Box<dyn Error>> {
+    ) -> Result<Vec<SteamApiPlayer>, reqwest::Error> {
         get_player_summaries(&self.steam_api_key, steamids)
     }
 

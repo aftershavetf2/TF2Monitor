@@ -1,5 +1,3 @@
-use std::error::Error;
-
 use crate::models::steamid::SteamID;
 use reqwest::blocking::get;
 use serde::Deserialize;
@@ -19,7 +17,7 @@ struct GetPlayerSummariesApiResponse {
 pub fn get_player_summaries(
     steam_api_key: &str,
     steamids: Vec<SteamID>,
-) -> Result<Vec<SteamApiPlayer>, Box<dyn Error>> {
+) -> Result<Vec<SteamApiPlayer>, reqwest::Error> {
     let steamids: Vec<String> = steamids.iter().map(|s| s.to_u64().to_string()).collect();
     let steamids = steamids.join(",");
 
