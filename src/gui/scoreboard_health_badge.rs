@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::theme;
 use crate::tf2::{lobby::Player, weapon_classes::PlayerClass};
-use eframe::egui::{self, Align, Color32, Galley, Layout, Pos2, Rect, Response, Sense, Ui};
+use eframe::egui::{self, Align, Color32, Galley, Layout, Pos2, Rect, Response, Sense, Ui, Vec2};
 
 const MINT: Color32 = Color32::from_rgb(157, 241, 203);
 const OVERHEAL_FILL: Color32 = Color32::from_rgb(33, 72, 59);
@@ -67,20 +67,7 @@ pub(super) fn show(
         text_color,
     );
     let badge_size = badge_text.size() + egui::vec2(8.0, 2.0);
-    let last_line = name.rows.last().map_or_else(
-        || Rect::from_min_size(Pos2::ZERO, name.size()),
-        |row| row.rect(),
-    );
-    let badge_left = last_line.right() + BADGE_GAP;
-    let badge_pos = if badge_left + badge_size.x <= width {
-        egui::pos2(
-            badge_left,
-            (last_line.center().y - badge_size.y / 2.0).max(0.0),
-        )
-    } else {
-        egui::pos2(0.0, name.size().y + 2.0)
-    };
-    let badge = Rect::from_min_size(badge_pos, badge_size);
+    let badge = badge_rect(&name, width, badge_size);
     let size = name.size().max(badge.max.to_vec2());
 
     ui.allocate_ui_with_layout(size, Layout::top_down(Align::LEFT), |ui| {
@@ -95,13 +82,7 @@ pub(super) fn show(
             paint_glow(ui, glow, response.rect.min, &name);
         }
         if ui.is_rect_visible(badge) {
-            let tooltip = health_badge.tooltip();
-            let badge_response =
-                ui.interact(badge, response.id.with("health_badge"), Sense::hover());
-            badge_response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &tooltip)
-            });
-            badge_response.on_hover_text_at_pointer(tooltip);
+            add_badge_tooltip(ui, badge, response.id.with("health_badge"), health_badge);
             ui.painter().rect_filled(badge, 5.0, fill);
             ui.painter().galley(
                 badge.center() - badge_text.size() / 2.0,
@@ -112,6 +93,31 @@ pub(super) fn show(
         response
     })
     .inner
+}
+
+fn badge_rect(name: &Galley, width: f32, badge_size: Vec2) -> Rect {
+    let last_line = name.rows.last().map_or_else(
+        || Rect::from_min_size(Pos2::ZERO, name.size()),
+        |row| row.rect(),
+    );
+    let badge_left = last_line.right() + BADGE_GAP;
+    let badge_pos = if badge_left + badge_size.x <= width {
+        egui::pos2(
+            badge_left,
+            (last_line.center().y - badge_size.y / 2.0).max(0.0),
+        )
+    } else {
+        egui::pos2(0.0, name.size().y + 2.0)
+    };
+    Rect::from_min_size(badge_pos, badge_size)
+}
+
+fn add_badge_tooltip(ui: &Ui, rect: Rect, id: egui::Id, health_badge: HealthBadge) {
+    let tooltip = health_badge.tooltip();
+    let response = ui.interact(rect, id, Sense::hover());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &tooltip));
+    response.on_hover_text_at_pointer(tooltip);
 }
 
 fn paint_glow(ui: &Ui, index: egui::layers::ShapeIdx, pos: Pos2, name: &Arc<Galley>) {
