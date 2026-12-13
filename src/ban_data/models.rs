@@ -55,23 +55,27 @@ impl Manifest {
         }
         let mut ids = HashSet::new();
         for community in &self.communities {
-            if community.id.is_empty()
-                || !community
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-                || !ids.insert(&community.id)
-                || community.file != format!("{}.json", community.id)
-                || community.gzip.file != format!("{}.json.gz", community.id)
-                || !valid_hash(&community.sha256)
-                || !valid_hash(&community.gzip.sha256)
-                || community.gzip.bytes > 64 * 1024 * 1024
-                || community.bytes > 256 * 1024 * 1024
-            {
+            if !ids.insert(community.id.as_str()) || !community.has_valid_metadata() {
                 return Err(format!("Invalid manifest entry: {}", community.id).into());
             }
         }
         Ok(())
+    }
+}
+
+impl Community {
+    fn has_valid_metadata(&self) -> bool {
+        !self.id.is_empty()
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            && self.file == format!("{}.json", self.id)
+            && self.gzip.file == format!("{}.json.gz", self.id)
+            && valid_hash(&self.sha256)
+            && valid_hash(&self.gzip.sha256)
+            && self.gzip.bytes <= 64 * 1024 * 1024
+            && self.bytes <= 256 * 1024 * 1024
     }
 }
 
