@@ -101,36 +101,13 @@ mod tests {
         },
         tf2::lobby::{Player, Team, friendships::Friendships},
     };
-    use eframe::egui::{self, Rect, pos2};
+    use eframe::egui::{self, Rect, epaint::ClippedShape, pos2};
 
     #[test]
     fn scoreboard_friendships_center_endpoints_over_icons_and_bend_by_steam_id() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let mut app = test_app();
-        let id = |offset| SteamID::from_u64(MIN_STEAMID64 + offset);
-        app.self_steamid = id(8);
-        app.lobby.players = [
-            (0, Team::Blue),
-            (1, Team::Blue),
-            (2, Team::Blue),
-            (4, Team::Blue),
-            (8, Team::Red),
-        ]
-        .into_iter()
-        .map(|(offset, team)| Player {
-            steamid: id(offset),
-            name: format!("Player {offset}"),
-            team,
-            friends: match offset {
-                0 => Some([id(1), app.self_steamid].into_iter().collect()),
-                2 => Some([id(4)].into_iter().collect()),
-                _ => None,
-            },
-            ..Default::default()
-        })
-        .collect();
-        app.lobby.friendships = Friendships::from_lobby(&app.lobby);
+        let mut app = scoreboard_with_friendships();
 
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_max(Pos2::ZERO, pos2(1280.0, 800.0))),
@@ -142,8 +119,47 @@ mod tests {
             });
         });
 
-        let mut class_centers: Vec<_> = output
-            .shapes
+        assert_friendship_endpoints_over_icons(&app, &output.shapes);
+        for (first, second, direction) in [(0, 1, 1.0), (2, 4, -1.0)] {
+            let start = app.friendship_positions[&player_id(first)];
+            let end = app.friendship_positions[&player_id(second)];
+            assert_friendship_curve_bend(&output.shapes, start, end, direction);
+        }
+    }
+
+    fn player_id(offset: u64) -> SteamID {
+        SteamID::from_u64(MIN_STEAMID64 + offset)
+    }
+
+    fn scoreboard_with_friendships() -> AppWin {
+        let mut app = test_app();
+        app.self_steamid = player_id(8);
+        app.lobby.players = [
+            (0, Team::Blue),
+            (1, Team::Blue),
+            (2, Team::Blue),
+            (4, Team::Blue),
+            (8, Team::Red),
+        ]
+        .into_iter()
+        .map(|(offset, team)| Player {
+            steamid: player_id(offset),
+            name: format!("Player {offset}"),
+            team,
+            friends: match offset {
+                0 => Some([player_id(1), app.self_steamid].into_iter().collect()),
+                2 => Some([player_id(4)].into_iter().collect()),
+                _ => None,
+            },
+            ..Default::default()
+        })
+        .collect();
+        app.lobby.friendships = Friendships::from_lobby(&app.lobby);
+        app
+    }
+
+    fn assert_friendship_endpoints_over_icons(app: &AppWin, shapes: &[ClippedShape]) {
+        let mut class_centers: Vec<_> = shapes
             .iter()
             .enumerate()
             .filter_map(|(index, shape)| match &shape.shape {
@@ -156,9 +172,9 @@ mod tests {
         class_centers.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
         assert_eq!(class_centers.len(), 5);
         for (offset, (icon_index, icon_center)) in [0, 1, 2, 4].into_iter().zip(class_centers) {
-            let anchor = app.friendship_positions[&id(offset)];
+            let anchor = app.friendship_positions[&player_id(offset)];
             assert!(anchor.distance(icon_center) <= 1.0);
-            let shapes_above_icon = &output.shapes[icon_index + 1..];
+            let shapes_above_icon = &shapes[icon_index + 1..];
             assert!(shapes_above_icon.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Circle(circle)
                     if circle.center == anchor && circle.radius == FRIENDSHIP_ENDPOINT_RADIUS)
@@ -168,25 +184,33 @@ mod tests {
                     if points.iter().any(|point| point.distance(anchor) < 0.01))
             }));
         }
+    }
 
-        for (first, second, direction) in [(0, 1, 1.0), (2, 4, -1.0)] {
-            let start = app.friendship_positions[&id(first)];
-            let end = app.friendship_positions[&id(second)];
-            assert_eq!(start.x, end.x);
-            let mut greatest_bend: f32 = 0.0;
-            for shape in &output.shapes {
-                if let egui::Shape::LineSegment { points, .. } = &shape.shape
-                    && points.iter().all(|p| p.y >= start.y && p.y <= end.y)
-                {
-                    for point in points {
-                        let offset = (point.x - start.x) * direction;
-                        assert!(offset >= 0.0);
-                        greatest_bend = greatest_bend.max(offset);
-                    }
-                }
+    fn assert_friendship_curve_bend(
+        shapes: &[ClippedShape],
+        start: Pos2,
+        end: Pos2,
+        direction: f32,
+    ) {
+        assert_eq!(start.x, end.x);
+        let mut greatest_bend: f32 = 0.0;
+        for shape in shapes {
+            let egui::Shape::LineSegment { points, .. } = &shape.shape else {
+                continue;
+            };
+            if !points
+                .iter()
+                .all(|point| point.y >= start.y && point.y <= end.y)
+            {
+                continue;
             }
-            assert!(greatest_bend >= SYMBOL_SIZE * 0.5 + FRIENDSHIP_ENDPOINT_RADIUS);
+            for point in points {
+                let offset = (point.x - start.x) * direction;
+                assert!(offset >= 0.0);
+                greatest_bend = greatest_bend.max(offset);
+            }
         }
+        assert!(greatest_bend >= SYMBOL_SIZE * 0.5 + FRIENDSHIP_ENDPOINT_RADIUS);
     }
 
     #[test]
