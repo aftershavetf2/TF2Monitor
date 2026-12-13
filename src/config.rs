@@ -20,8 +20,8 @@ pub const LOGFILE_FILE_NOT_EXIST_DELAY: Duration = Duration::from_millis(10 * 10
 /// TF2BD thread delay
 pub const TF2BD_LOOP_DELAY: Duration = Duration::from_millis(50);
 
-/// GUI delays
-pub const GUI_REPAINT_DELAY: Duration = Duration::from_millis(16 * 2);
+/// Fallback repaint delay when no view requests an earlier frame.
+pub const GUI_REPAINT_DELAY: Duration = Duration::from_millis(250);
 
 /// Steam API batch sizes - how many players to process per loop iteration
 pub const NUM_PLAYTIMES_TO_FETCH: usize = 4;
