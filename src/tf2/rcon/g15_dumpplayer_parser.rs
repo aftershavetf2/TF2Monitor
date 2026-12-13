@@ -87,44 +87,24 @@ impl G15DumpPlayerParser {
 
     fn parse_dump(data: &str, default_seen_counter: u32) -> DumpData {
         let mut dump = DumpData::default();
-        let mut current_section = "";
 
         let re_field = Regex::new(r"(?m)^([a-zA-Z0-9_\[\]]+)\s+\w+\s+\((.*?)\)$").unwrap();
         let re_indexed = Regex::new(r"([^\[]+)\[(\d+)\]").unwrap();
 
-        for line in data.lines() {
-            if line.starts_with("(playerresource)") {
-                current_section = "playerresource";
+        let fields = data
+            .lines()
+            .skip_while(|line| !line.starts_with("(playerresource)"))
+            .skip(1);
+        for line in fields {
+            let Some(field) = re_field.captures(line) else {
                 continue;
-            }
-
-            if current_section == "playerresource"
-                && let Some(caps) = re_field.captures(line)
-            {
-                let raw_key = &caps[1];
-                let value_str = &caps[2];
-
-                if let Some(cap_indexed) = re_indexed.captures(raw_key) {
-                    let key = cap_indexed[1].to_string();
-                    let index: usize = cap_indexed[2].parse().unwrap_or(999);
-
-                    let entry = dump.player_resource.players.entry(index).or_default();
-
-                    match key.as_str() {
-                        "m_szName" => entry.name = Some(value_str.to_string()),
-                        "m_bConnected" => entry.connected = Some(value_str == "true"),
-                        "m_bValid" => entry.valid = Some(value_str == "true"),
-                        "m_bAlive" => entry.alive = value_str.parse().ok(),
-                        "m_iHealth" => entry.health = value_str.parse().ok(),
-                        "m_iPing" => entry.ping_ms = value_str.parse().ok(),
-                        "m_iDeaths" => entry.deaths = value_str.parse().ok(),
-                        "m_iTeam" => entry.team = value_str.parse().ok(),
-                        "m_iAccountID" => entry.account_id = value_str.parse().ok(),
-                        "m_iUserID" => entry.user_id = value_str.parse().ok(),
-                        _ => {}
-                    }
-                }
-            }
+            };
+            let Some(indexed_key) = re_indexed.captures(&field[1]) else {
+                continue;
+            };
+            let index: usize = indexed_key[2].parse().unwrap_or(999);
+            let entry = dump.player_resource.players.entry(index).or_default();
+            entry.parse_field(&indexed_key[1], &field[2]);
         }
 
         // Set seen_counter for all players
@@ -158,6 +138,22 @@ struct PlayerEntry {
 }
 
 impl PlayerEntry {
+    fn parse_field(&mut self, key: &str, value: &str) {
+        match key {
+            "m_szName" => self.name = Some(value.to_string()),
+            "m_bConnected" => self.connected = Some(value == "true"),
+            "m_bValid" => self.valid = Some(value == "true"),
+            "m_bAlive" => self.alive = value.parse().ok(),
+            "m_iHealth" => self.health = value.parse().ok(),
+            "m_iPing" => self.ping_ms = value.parse().ok(),
+            "m_iDeaths" => self.deaths = value.parse().ok(),
+            "m_iTeam" => self.team = value.parse().ok(),
+            "m_iAccountID" => self.account_id = value.parse().ok(),
+            "m_iUserID" => self.user_id = value.parse().ok(),
+            _ => {}
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.connected == Some(true)
             && self.valid == Some(true)
@@ -184,7 +180,8 @@ mod tests {
     #[test]
     fn reads_alive_status_without_treating_missing_values_as_dead() {
         let mut parser = G15DumpPlayerParser::new();
-        let player = "(playerresource)\n\
+        let player = "m_bAlive[1] bool (false)\n\
+                      (playerresource)\n\
                       m_szName[1] string (Player)\n\
                       m_bConnected[1] bool (true)\n\
                       m_bValid[1] bool (true)\n\
