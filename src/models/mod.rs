@@ -50,6 +50,7 @@ pub struct AppWin {
     pub open_player_details_windows: Vec<SteamID>,
     pub(crate) player_details_friends_open: Cell<bool>,
     pub(crate) player_details_comments_open: Cell<bool>,
+    pub(crate) shadefall_stats: crate::gui::shadefall_stats::ShadefallStats,
     pub spectating: bool,
 
     // When drawing the scoreboard, we remember the center positions of each player's team indicator.
@@ -124,6 +125,7 @@ impl AppWin {
             open_player_details_windows: Vec::new(),
             player_details_friends_open: Cell::new(false),
             player_details_comments_open: Cell::new(true),
+            shadefall_stats: Default::default(),
             spectating: false,
 
             friendship_positions: HashMap::new(),

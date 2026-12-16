@@ -26,6 +26,7 @@ pub mod scoreboard;
 mod scoreboard_health_badge;
 pub mod scoreboard_team;
 pub mod settings_window;
+pub(crate) mod shadefall_stats;
 pub mod shortcut;
 pub mod tabs;
 pub mod tf2bd_lists_window;

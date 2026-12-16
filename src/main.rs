@@ -5,6 +5,7 @@ mod db;
 mod gui;
 mod models;
 mod reputation;
+mod shadefall;
 mod tf2;
 mod tf2bd;
 mod utils;

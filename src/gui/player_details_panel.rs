@@ -136,6 +136,8 @@ pub fn add_player_details_for_steamid(
     }
 
     add_player_sourcebans(player, ui);
+    ui.add_space(12.0);
+    app_win.shadefall_stats.show(ui, steamid);
 
     ui.label("");
 
