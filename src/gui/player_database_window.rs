@@ -1,4 +1,8 @@
-use super::{add_player_dialog, theme};
+use super::{
+    add_player_dialog,
+    player_name::{self, PlayerDetailsClick},
+    theme,
+};
 use crate::{
     db::{
         connection::DbPool,
@@ -138,13 +142,13 @@ fn show_player_database_content(ui: &mut Ui, app_win: &mut AppWin) {
         &app_win.player_database_search,
         &app_win.player_database_filters,
     );
-    if let Some(player) = show_player_database_results(
+    if let Some(click) = show_player_database_results(
         ui,
         cache,
         &mut app_win.player_database_page,
         &app_win.tf2bd_lists,
     ) {
-        app_win.open_player_details_window(player);
+        click.apply(app_win, ui.ctx());
     }
 }
 
@@ -270,7 +274,7 @@ fn show_player_database_results(
     cache: &PlayerDatabaseCache,
     current_page: &mut usize,
     lists: &PlayerLists,
-) -> Option<SteamID> {
+) -> Option<PlayerDetailsClick> {
     let total_count = cache.players.len();
     let filtered = &cache.filtered.as_ref()?.indices;
     ui.add_space(ui.spacing().item_spacing.y);
@@ -314,7 +318,7 @@ fn show_player_grid<'a>(
     page: usize,
     players: impl Iterator<Item = &'a DatabasePlayer>,
     lists: &PlayerLists,
-) -> Option<SteamID> {
+) -> Option<PlayerDetailsClick> {
     ScrollArea::both()
         .id_salt(("player_database_scroll", page))
         .auto_shrink([false, false])
@@ -338,21 +342,25 @@ fn show_player_grid<'a>(
                     ui.strong("Flags");
                     ui.end_row();
 
-                    let mut opened_player = None;
+                    let mut details_click = None;
                     for player in players {
-                        if show_player_row(ui, player, lists) {
-                            opened_player = Some(player.steamid);
+                        if let Some(click) = show_player_row(ui, player, lists) {
+                            details_click = Some(click);
                         }
                     }
-                    opened_player
+                    details_click
                 })
                 .inner
         })
         .inner
 }
 
-fn show_player_row(ui: &mut Ui, player: &DatabasePlayer, lists: &PlayerLists) -> bool {
-    let name = ui.add(egui::Label::new(&player.name).sense(egui::Sense::click()));
+fn show_player_row(
+    ui: &mut Ui,
+    player: &DatabasePlayer,
+    lists: &PlayerLists,
+) -> Option<PlayerDetailsClick> {
+    let name = player_name::show(ui, player.steamid, &player.name);
     let steam_id =
         ui.add(egui::Label::new(player.steamid.to_u64().to_string()).sense(egui::Sense::click()));
     ui.horizontal_wrapped(|ui| {
@@ -367,7 +375,8 @@ fn show_player_row(ui: &mut Ui, player: &DatabasePlayer, lists: &PlayerLists) ->
         super::markings::add_tf2bd_badge(ui, player.steamid, lists);
     });
     ui.end_row();
-    name.double_clicked() || steam_id.double_clicked()
+    name.click
+        .or_else(|| PlayerDetailsClick::from_response(player.steamid, &steam_id))
 }
 
 fn show_pagination(ui: &mut Ui, page: usize, page_count: usize) -> usize {

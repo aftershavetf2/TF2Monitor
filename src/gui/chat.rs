@@ -1,6 +1,7 @@
 use super::{
     colors::{CHAT_BLU_COLOR, CHAT_RED_COLOR},
     markings::{add_flags, add_tf2bd_badge},
+    player_name,
 };
 use crate::{
     models::AppWin,
@@ -121,13 +122,11 @@ fn add_chat_row(ui: &mut Ui, app_win: &mut AppWin, chat_row: &LobbyChat) {
             );
         }
 
-        // Add the formatted text to the UI and make it clickable
-        if ui
-            .label(job)
-            .on_hover_text(format!("Original message: {}", chat_row.message))
-            .clicked()
-        {
-            app_win.set_selected_player(chat_row.steamid);
+        let name = player_name::show(ui, chat_row.steamid, job);
+        name.response
+            .on_hover_text(format!("Original message: {}", chat_row.message));
+        if let Some(click) = name.click {
+            click.apply(app_win, ui.ctx());
         }
     });
 }

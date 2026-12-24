@@ -43,6 +43,79 @@ fn commands(output: &egui::FullOutput) -> &[ViewportCommand] {
 }
 
 #[test]
+fn kill_feed_names_select_and_open_their_players_by_steamid() {
+    use crate::{models::steamid::SteamID, tf2::lobby::LobbyKill};
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut app = crate::models::player_profile::test_app();
+    let killer = SteamID::from_u64(76561197960265729);
+    let victim = SteamID::from_u64(76561197960265730);
+    app.lobby.kill_feed.push(LobbyKill {
+        killer,
+        victim,
+        killer_name: "Player".into(),
+        victim_name: "Player".into(),
+        weapon: "rocket_launcher".into(),
+        crit: true,
+    });
+
+    let frame = |app: &mut crate::models::AppWin, events| {
+        run_ui(&ctx, input(events, 1.0, false, false), |root| {
+            egui::Panel::right("details").show(root, |ui| {
+                super::player_details_panel::add_player_details_panel(app, ui);
+            });
+            egui::CentralPanel::default().show(root, |ui| {
+                super::kill_feed::add_kill_feed(ui, app);
+            });
+        })
+    };
+    frame(&mut app, vec![]);
+    let output = frame(&mut app, vec![]);
+    let text_center = |text: &egui::epaint::TextShape| {
+        text.galley.rows[0].rect_without_leading_space().center() + text.pos.to_vec2()
+    };
+    let names: Vec<_> = text_shapes(&output)
+        .filter(|text| text.galley.text() == "Player")
+        .map(text_center)
+        .collect();
+    assert_eq!(names.len(), 2);
+
+    for (index, (pos, expected)) in names.into_iter().zip([killer, victim]).enumerate() {
+        let hovered = frame(&mut app, vec![Event::PointerMoved(pos)]);
+        assert_eq!(
+            hovered.platform_output.cursor_icon,
+            egui::CursorIcon::Default
+        );
+        let name = text_shapes(&hovered)
+            .find(|text| text.galley.text() == "Player" && text_center(text) == pos)
+            .expect("The hovered player name is visible");
+        assert_eq!(name.underline, egui::Stroke::NONE);
+
+        frame(&mut app, pointer(pos, true));
+        frame(&mut app, pointer(pos, false));
+        assert_eq!(app.selected_player, Some(expected));
+        assert_eq!(app.open_player_details_windows.len(), index);
+        let details = frame(&mut app, vec![]);
+        let steamid_label = format!("SteamID64: {}", expected.to_u64());
+        assert!(text_shapes(&details).any(|text| text.galley.text() == steamid_label));
+
+        frame(&mut app, pointer(pos, true));
+        frame(&mut app, pointer(pos, false));
+        assert_eq!(app.open_player_details_windows.len(), index + 1);
+        assert_eq!(app.open_player_details_windows.last(), Some(&expected));
+    }
+
+    let weapon = text_shapes(&output)
+        .find(|text| text.galley.text() == "rocket launcher")
+        .expect("The weapon is visible");
+    let pos = text_center(weapon);
+    frame(&mut app, pointer(pos, true));
+    frame(&mut app, pointer(pos, false));
+    assert_eq!(app.selected_player, Some(victim));
+}
+
+#[test]
 fn settings_masks_the_steam_api_key_and_shows_save_errors() {
     let ctx = egui::Context::default();
     theme::install(&ctx);
@@ -241,7 +314,7 @@ fn profile_comments_header_keeps_its_state_when_switching_players() {
 }
 
 #[test]
-fn clicking_an_uncached_friend_opens_and_requests_their_player_details() {
+fn clicking_an_uncached_friend_selects_them_and_double_clicking_opens_their_window() {
     use crate::{
         db::{entities::NewFriendship, queries},
         models::{
@@ -252,7 +325,7 @@ fn clicking_an_uncached_friend_opens_and_requests_their_player_details() {
 
     let owner = SteamID::from_u64(MIN_STEAMID64 + 1);
     let friend = SteamID::from_u64(MIN_STEAMID64 + 2);
-    for floating in [false, true] {
+    for (floating, double_click) in [(false, false), (false, true), (true, false), (true, true)] {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         ctx.global_style_mut(|style| style.animation_time = 0.0);
@@ -274,12 +347,15 @@ fn clicking_an_uncached_friend_opens_and_requests_their_player_details() {
             app.open_player_details_window(owner);
         }
 
+        let time = std::cell::Cell::new(0.0);
         let frame = |app: &mut crate::models::AppWin, events| {
             let mut raw = input(events, 1.0, false, false);
+            time.set(time.get() + 0.016);
+            raw.time = Some(time.get());
             raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 900.0)));
             run_ui(&ctx, raw, |root| {
                 if !floating {
-                    egui::CentralPanel::default().show(root, |ui| {
+                    egui::Panel::right("details").default_size(500.0).show(root, |ui| {
                         super::player_details_panel::add_player_details_panel(app, ui);
                     });
                 }
@@ -336,19 +412,30 @@ fn clicking_an_uncached_friend_opens_and_requests_their_player_details() {
                 .all(|command| { !matches!(command, egui::OutputCommand::OpenUrl(_)) })
         );
 
-        let expected = if floating {
-            vec![owner, friend]
-        } else {
-            vec![friend]
-        };
+        let mut expected = if floating { vec![owner] } else { vec![] };
         assert_eq!(app.open_player_details_windows, expected);
-        assert_eq!(app.selected_player, Some(owner));
+        if double_click {
+            frame(&mut app, pointer(row, true));
+            frame(&mut app, pointer(row, false));
+            expected.push(friend);
+        } else {
+            if !floating {
+                assert_eq!(app.selected_player, Some(owner));
+            }
+            time.set(time.get() + 0.5);
+            frame(&mut app, vec![]);
+        }
+
+        assert_eq!(app.open_player_details_windows, expected);
+        assert_eq!(app.selected_player, Some(friend));
         app.get_latest_lobby();
         assert!(app.bus.lock().unwrap().profile_requests.contains(&friend));
         frame(&mut app, vec![]);
         let output = frame(&mut app, vec![]);
         let id_label = format!("SteamID64: {}", friend.to_u64());
-        assert!(text_shapes(&output).any(|text| text.galley.text() == id_label));
+        if !floating || double_click {
+            assert!(text_shapes(&output).any(|text| text.galley.text() == id_label));
+        }
     }
 }
 

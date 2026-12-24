@@ -1,4 +1,4 @@
-use super::player_tooltip::add_player_tooltip;
+use super::{player_name, player_tooltip::add_player_tooltip};
 use crate::models::AppWin;
 use eframe::egui::Ui;
 
@@ -25,18 +25,12 @@ pub fn add_recently_left_players(app_win: &mut AppWin, ui: &mut Ui) {
                     });
             }
 
-            if ui
-                .label(player.name.as_str())
-                .on_hover_ui_at_pointer(|ui| add_player_tooltip(ui, player, &app_win.tf2bd_lists))
-                .clicked()
-            {
-                app_win.set_selected_player(player.steamid);
+            let name = player_name::show(ui, player.steamid, player.name.as_str());
+            name.response
+                .on_hover_ui_at_pointer(|ui| add_player_tooltip(ui, player, &app_win.tf2bd_lists));
+            if let Some(click) = name.click {
+                click.apply(app_win, ui.ctx());
             }
-
-            // ui.hyperlink_to(player.name.as_str(), player.steamid.steam_history_url())
-            //     .on_hover_text("Click to view on Steam History")
-            //     .on_hover_ui_at_pointer(|ui| add_player_tooltip(ui, player));
-            // });
         }
     });
 }

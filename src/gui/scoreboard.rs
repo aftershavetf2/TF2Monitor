@@ -1,9 +1,11 @@
-use super::{recently_left::add_recently_left_players, scoreboard_team::scoreboard_team};
+use super::{
+    player_name, recently_left::add_recently_left_players, scoreboard_team::scoreboard_team,
+};
 use crate::{
     models::AppWin,
     tf2::lobby::{Player, Team},
 };
-use eframe::egui::{Color32, Direction, Layout, Ui, vec2};
+use eframe::egui::{Color32, Direction, Layout, RichText, Ui, vec2};
 
 const EMPTY_SCOREBOARD_HEIGHT: f32 = 160.0;
 
@@ -49,7 +51,18 @@ pub fn add_scoreboard(app_win: &mut AppWin, ui: &mut Ui) {
         add_unknown_team_players(app_win, ui, &unknown_players);
     }
 
-    add_spectator_summary(ui, &spectator_players, !unknown_players.is_empty());
+    if !spectator_players.is_empty() {
+        add_player_summary(
+            app_win,
+            ui,
+            "Spectators:",
+            &spectator_players,
+            Color32::WHITE,
+        );
+        if !unknown_players.is_empty() {
+            ui.separator();
+        }
+    }
     add_recently_left_players(app_win, ui);
 }
 
@@ -63,29 +76,37 @@ fn add_unknown_team_players(app_win: &mut AppWin, ui: &mut Ui, players: &[&Playe
 
     if !overflow.is_empty() {
         ui.separator();
-        let names = joined_player_names(overflow);
-        ui.colored_label(super::theme::muted_text(), format!("Unknown team: {names}"));
+        add_player_summary(
+            app_win,
+            ui,
+            "Unknown team:",
+            overflow,
+            super::theme::muted_text(),
+        );
     }
 }
 
-fn add_spectator_summary(ui: &mut Ui, spectators: &[&Player], has_unknown_players: bool) {
-    if spectators.is_empty() {
-        return;
-    }
-
-    let names = joined_player_names(spectators);
-    ui.colored_label(Color32::WHITE, format!("Spectators: {names}"));
-    if has_unknown_players {
-        ui.separator();
-    }
-}
-
-fn joined_player_names(players: &[&Player]) -> String {
-    players
-        .iter()
-        .map(|player| player.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+fn add_player_summary(
+    app_win: &mut AppWin,
+    ui: &mut Ui,
+    title: &str,
+    players: &[&Player],
+    color: Color32,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(color, title);
+        for (index, player) in players.iter().enumerate() {
+            let text = if index + 1 == players.len() {
+                std::borrow::Cow::Borrowed(player.name.as_str())
+            } else {
+                std::borrow::Cow::Owned(format!("{},", player.name))
+            };
+            let name = player_name::show(ui, player.steamid, RichText::new(text).color(color));
+            if let Some(click) = name.click {
+                click.apply(app_win, ui.ctx());
+            }
+        }
+    });
 }
 
 fn cmp_for_scoreboard(a: &Player, b: &Player) -> std::cmp::Ordering {
@@ -140,13 +161,17 @@ mod tests {
             ..Default::default()
         });
 
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
-            ..Default::default()
+        let frame = |app: &mut AppWin, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            super::super::tests::run_ui(&ctx, input, |root| {
+                egui::CentralPanel::default().show(root, |ui| add_scoreboard(app, ui));
+            })
         };
-        let output = super::super::tests::run_ui(&ctx, input, |root| {
-            egui::CentralPanel::default().show(root, |ui| add_scoreboard(&mut app, ui));
-        });
+        let output = frame(&mut app, vec![]);
         let labels: Vec<_> = output
             .shapes
             .iter()
@@ -157,17 +182,67 @@ mod tests {
             .collect();
         assert!(labels.contains(&"Players 1-12 - 12 players"));
         assert!(labels.contains(&"Players 13-24 - 12 players"));
-        assert!(labels.contains(&"Unknown team: Player 02, Player 01"));
-        assert!(labels.contains(&"Spectators: Observer"));
+        assert!(labels.ends_with(&[
+            "Unknown team:",
+            "Player 02,",
+            "Player 01",
+            "Spectators:",
+            "Observer"
+        ]));
         let rows: Vec<_> = labels
             .into_iter()
-            .filter(|label| label.starts_with("Player "))
+            .filter(|label| {
+                label.starts_with("Player ") && !["Player 02,", "Player 01"].contains(label)
+            })
             .collect();
         let expected: Vec<_> = (3..=26)
             .rev()
             .map(|kills| format!("Player {kills:02}"))
             .collect();
         assert_eq!(rows, expected);
+
+        for (index, (label, account)) in [("Player 02,", 2), ("Observer", 27)]
+            .into_iter()
+            .enumerate()
+        {
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(
+                        text.pos
+                            + text.galley.rows[0]
+                                .rect_without_leading_space()
+                                .center()
+                                .to_vec2(),
+                    ),
+                    _ => None,
+                })
+                .expect("Player name is visible");
+            let click = |app: &mut AppWin| {
+                for pressed in [true, false] {
+                    frame(
+                        app,
+                        vec![
+                            egui::Event::PointerMoved(position),
+                            egui::Event::PointerButton {
+                                pos: position,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            let steamid = SteamID::from_u64(MIN_STEAMID64 + account);
+            click(&mut app);
+            assert_eq!(app.selected_player, Some(steamid));
+            assert_eq!(app.open_player_details_windows.len(), index);
+            click(&mut app);
+            assert_eq!(app.open_player_details_windows.len(), index + 1);
+            assert_eq!(app.open_player_details_windows.last(), Some(&steamid));
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::player_name::{self, PlayerDetailsClick};
 use crate::{models::steamid::SteamID, tf2::lobby::friendships::KnownFriend};
 use eframe::egui::Ui;
 use jiff::{Timestamp, tz::TimeZone};
@@ -7,7 +8,7 @@ pub(super) fn show(
     ui: &mut Ui,
     open: &Cell<bool>,
     friends: &HashMap<SteamID, KnownFriend>,
-) -> Option<SteamID> {
+) -> Option<PlayerDetailsClick> {
     if friends.is_empty() {
         ui.label("0 friends");
         return None;
@@ -23,7 +24,10 @@ pub(super) fn show(
     .flatten()
 }
 
-fn show_friends(ui: &mut Ui, friends: &HashMap<SteamID, KnownFriend>) -> Option<SteamID> {
+fn show_friends(
+    ui: &mut Ui,
+    friends: &HashMap<SteamID, KnownFriend>,
+) -> Option<PlayerDetailsClick> {
     let mut rows: Vec<_> = friends.iter().collect();
     rows.sort_by(|(a_id, a), (b_id, b)| {
         a.name
@@ -34,28 +38,29 @@ fn show_friends(ui: &mut Ui, friends: &HashMap<SteamID, KnownFriend>) -> Option<
     });
     let mut selected = None;
     for (&id, friend) in rows {
-        if show_friend(ui, id, friend) {
-            selected = Some(id);
+        if let Some(click) = show_friend(ui, id, friend) {
+            selected = Some(click);
         }
     }
     selected
 }
 
-fn show_friend(ui: &mut Ui, steamid: SteamID, friend: &KnownFriend) -> bool {
+fn show_friend(ui: &mut Ui, steamid: SteamID, friend: &KnownFriend) -> Option<PlayerDetailsClick> {
     ui.horizontal_wrapped(|ui| {
         let name = friend
             .name
             .as_deref()
             .map_or_else(|| Cow::Owned(steamid.to_u64().to_string()), Cow::Borrowed);
-        let link = ui.link(name);
-        let clicked = link.clicked();
+        let name = player_name::show(ui, steamid, name);
         if let Some(at) = friend.removal_observed_at {
             let label = ui.weak("Former Friend");
-            link.union(label).on_hover_text(removed_tooltip(at));
+            name.response
+                .union(label)
+                .on_hover_text(removed_tooltip(at));
         } else {
-            link.on_hover_text("Open Player Details");
+            name.response.on_hover_text("View player details");
         }
-        clicked
+        name.click
     })
     .inner
 }

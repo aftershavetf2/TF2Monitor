@@ -3,6 +3,7 @@ use super::{
     colors::{TEAM_BLU_COLOR, TEAM_RED_COLOR},
     markings::add_reputation,
     player_class_symbol::{add_player_class_symbol, inferred_class},
+    player_name::{self, PlayerDetailsClick},
     player_tooltip::add_player_tooltip,
     playtime::add_playtime,
     scoreboard_health_badge::{self, HealthBadge},
@@ -425,17 +426,18 @@ fn add_player_name(
 
                 let name_width = (column_right - ui.cursor().left()).max(1.0);
                 let name = layout_player_name(ui, player, name_width);
-                let response = match health_badge {
-                    Some(badge) => scoreboard_health_badge::show(ui, name, name_width, badge),
-                    None => ui.add(egui::Label::new(name)),
+                let name = match health_badge {
+                    Some(badge) => {
+                        scoreboard_health_badge::show(ui, player.steamid, name, name_width, badge)
+                    }
+                    None => player_name::show(ui, player.steamid, name),
                 };
-                let response = response
-                    .on_hover_cursor(CursorIcon::Default)
-                    .on_hover_ui_at_pointer(|ui| {
-                        add_player_tooltip(ui, player, &app_win.tf2bd_lists)
-                    });
-
-                handle_player_click(app_win, player.steamid, &response);
+                name.response.on_hover_ui_at_pointer(|ui| {
+                    add_player_tooltip(ui, player, &app_win.tf2bd_lists)
+                });
+                if let Some(click) = name.click {
+                    click.apply(app_win, ui.ctx());
+                }
             });
         });
     });
@@ -472,11 +474,8 @@ fn player_name_color(player: &Player) -> Color32 {
 }
 
 fn handle_player_click(app_win: &mut AppWin, steamid: SteamID, response: &egui::Response) {
-    if response.clicked() {
-        app_win.set_selected_player(steamid);
-    }
-    if response.double_clicked() {
-        app_win.open_player_details_window(steamid);
+    if let Some(click) = PlayerDetailsClick::from_response(steamid, response) {
+        click.apply(app_win, &response.ctx);
     }
 }
 
@@ -502,7 +501,7 @@ fn add_team_symbol(
                 .are_friends(self_steamid, player.steamid)
             {
                 ui.colored_label(Color32::RED, "❤")
-                    .on_hover_text(format!("{} is in your friendlist", player.name));
+                    .on_hover_text("In your friends list");
             }
         });
     });

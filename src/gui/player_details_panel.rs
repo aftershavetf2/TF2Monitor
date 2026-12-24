@@ -1,5 +1,8 @@
 use super::{
-    colors::hex_to_rgb, comments::add_profile_comments, player_flag_editor::add_player_flag_editor,
+    colors::hex_to_rgb,
+    comments::add_profile_comments,
+    player_flag_editor::add_player_flag_editor,
+    player_name::{self, PlayerDetailsClick},
     playtime::add_playtime,
 };
 use crate::{
@@ -23,15 +26,54 @@ pub fn add_player_details_panel(app_win: &mut AppWin, ui: &mut Ui) {
         return;
     };
 
-    let selected_friend = ScrollArea::vertical()
+    let click = ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             add_player_details_for_steamid(app_win, ui, steamid)
         })
         .inner;
-    if let Some(friend) = selected_friend {
-        open_friend_details(app_win, ui.ctx(), friend);
+    if let Some(click) = inline_details_click(ui, steamid, click) {
+        click.apply(app_win, ui.ctx());
     }
+}
+
+// A single click replaces this profile, so keep its links visible while a
+// second click can still arrive.
+fn inline_details_click(
+    ui: &Ui,
+    owner: SteamID,
+    click: Option<PlayerDetailsClick>,
+) -> Option<PlayerDetailsClick> {
+    let id = ui.scope_id().with("pending_profile_click");
+    let pending = ui.data_mut(|data| {
+        let pending = data.get_temp::<(SteamID, PlayerDetailsClick, f64)>(id);
+        data.remove::<(SteamID, PlayerDetailsClick, f64)>(id);
+        pending
+    });
+    let now = ui.input(|input| input.time);
+    let (click, deadline) = match click {
+        Some(click) if click.open_window || click.steamid == owner => return Some(click),
+        Some(click) => {
+            let delay = ui
+                .ctx()
+                .options(|options| options.input_options.max_double_click_delay);
+            (click, now + delay)
+        }
+        None => {
+            let (pending_owner, click, deadline) = pending?;
+            if pending_owner != owner {
+                return None;
+            }
+            (click, deadline)
+        }
+    };
+    if deadline <= now {
+        return Some(click);
+    }
+    ui.data_mut(|data| data.insert_temp(id, (owner, click, deadline)));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
+    None
 }
 
 pub fn show_player_details_windows(app_win: &mut AppWin, ctx: &egui::Context) {
@@ -41,13 +83,11 @@ pub fn show_player_details_windows(app_win: &mut AppWin, ctx: &egui::Context) {
 
     let open_windows = app_win.open_player_details_windows.clone();
     let mut still_open = Vec::with_capacity(open_windows.len());
-    let mut selected_friend = None;
+    let mut details_click = None;
 
     for steamid in open_windows {
         let mut window_open = true;
-        let window_title = player_window_title(app_win, steamid);
-
-        let window = super::theme::window(ctx, window_title)
+        let window = super::theme::window(ctx, "Player Details")
             .id(player_details_window_id(steamid))
             .open(&mut window_open)
             .resizable(true)
@@ -62,8 +102,8 @@ pub fn show_player_details_windows(app_win: &mut AppWin, ctx: &egui::Context) {
                     .inner
             });
 
-        if let Some(friend) = window.and_then(|window| window.inner.flatten()) {
-            selected_friend = Some(friend);
+        if let Some(click) = window.and_then(|window| window.inner.flatten()) {
+            details_click = Some(click);
         }
         if window_open {
             still_open.push(steamid);
@@ -71,29 +111,20 @@ pub fn show_player_details_windows(app_win: &mut AppWin, ctx: &egui::Context) {
     }
 
     app_win.open_player_details_windows = still_open;
-    if let Some(friend) = selected_friend {
-        open_friend_details(app_win, ctx, friend);
+    if let Some(click) = details_click {
+        click.apply(app_win, ctx);
     }
 }
 
-fn player_details_window_id(steamid: SteamID) -> egui::Id {
+pub(super) fn player_details_window_id(steamid: SteamID) -> egui::Id {
     egui::Id::unique(("player_details_window", steamid.to_u64()))
 }
 
-fn open_friend_details(app_win: &mut AppWin, ctx: &egui::Context, friend: SteamID) {
-    app_win.open_player_details_window(friend);
-    ctx.move_to_top(egui::LayerId::new(
-        egui::Order::Middle,
-        player_details_window_id(friend),
-    ));
-    ctx.request_repaint();
-}
-
-pub fn add_player_details_for_steamid(
+pub(super) fn add_player_details_for_steamid(
     app_win: &AppWin,
     ui: &mut Ui,
     steamid: SteamID,
-) -> Option<SteamID> {
+) -> Option<PlayerDetailsClick> {
     let profile = match app_win.player_profile(steamid) {
         Ok(profile) => profile,
         Err(error) => {
@@ -114,7 +145,7 @@ pub fn add_player_details_for_steamid(
     }
     ui.add_space(8.0);
 
-    add_profile_summary(player, ui, status);
+    let name_click = add_profile_summary(player, ui, status);
 
     ui.label("");
 
@@ -145,18 +176,18 @@ pub fn add_player_details_for_steamid(
 
     ui.label("");
 
-    let selected_friend = profile.friends.as_ref().and_then(|friends| {
+    let friend_click = profile.friends.as_ref().and_then(|friends| {
         super::friend_list::show(ui, &app_win.player_details_friends_open, friends)
     });
 
-    add_player_comments(
+    let comment_click = add_player_comments(
         ui,
         &app_win.player_details_comments_open,
         &profile,
         status,
         app_win.profile_comments_errors.get(&steamid),
     );
-    selected_friend
+    comment_click.or(friend_click).or(name_click)
 }
 
 fn prepare_display_player(
@@ -182,7 +213,7 @@ fn add_player_comments(
     profile: &PlayerProfile,
     status: Option<&FetchStatus>,
     error: Option<&ProfileCommentsError>,
-) {
+) -> Option<PlayerDetailsClick> {
     let comments_error = error.map(|error| match error {
         ProfileCommentsError::SteamCommunity => "Could not fetch comments from Steam Community.",
         ProfileCommentsError::PrivateProfile => "This Steam profile is private.",
@@ -203,7 +234,7 @@ fn add_player_comments(
         profile.comments.as_deref(),
         comments_placeholder,
         comments_error,
-    );
+    )
 }
 
 fn profile_summary_status(status: Option<&FetchStatus>) -> (bool, &'static str) {
@@ -217,7 +248,11 @@ fn profile_summary_status(status: Option<&FetchStatus>) -> (bool, &'static str) 
     }
 }
 
-fn add_profile_summary(player: &Player, ui: &mut Ui, status: Option<&FetchStatus>) {
+fn add_profile_summary(
+    player: &Player,
+    ui: &mut Ui,
+    status: Option<&FetchStatus>,
+) -> Option<PlayerDetailsClick> {
     let (loading, missing) = profile_summary_status(status);
     ui.horizontal(|ui| {
         if let Some(steam_info) = &player.steam_info {
@@ -227,7 +262,11 @@ fn add_profile_summary(player: &Player, ui: &mut Ui, status: Option<&FetchStatus
         }
 
         ui.vertical(|ui| {
-            ui.heading(player.name.as_str());
+            let name = player_name::show(
+                ui,
+                player.steamid,
+                egui::RichText::new(player.name.as_str()).heading(),
+            );
 
             if let Some(steam_info) = &player.steam_info {
                 ui.label(if steam_info.public_profile {
@@ -262,8 +301,11 @@ fn add_profile_summary(player: &Player, ui: &mut Ui, status: Option<&FetchStatus
             } else {
                 ui.label("No Steam bans");
             }
-        });
-    });
+            name.click
+        })
+        .inner
+    })
+    .inner
 }
 
 fn add_session_activity(app_win: &AppWin, ui: &mut Ui, steamid: SteamID, is_live: bool) {
@@ -279,21 +321,6 @@ fn add_session_activity(app_win: &AppWin, ui: &mut Ui, steamid: SteamID, is_live
     } else {
         ui.label("Not on the current server");
     }
-}
-
-fn player_window_title(app_win: &AppWin, steamid: SteamID) -> String {
-    if let Some(live) = app_win
-        .lobby
-        .get_player(None, Some(steamid))
-        .filter(|player| !player.name.trim().is_empty())
-    {
-        return format!("Player Details - {}", live.name);
-    }
-    let name = app_win
-        .player_profile(steamid)
-        .map(|p| p.name)
-        .unwrap_or_else(|_| steamid.to_u64().to_string());
-    format!("Player Details - {name}")
 }
 
 fn add_player_avatar(ui: &mut Ui, avatar_url: &str) {

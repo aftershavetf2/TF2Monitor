@@ -1,8 +1,13 @@
+use super::{
+    player_name::{self, PlayerNameResponse},
+    theme,
+};
+use crate::{
+    models::steamid::SteamID,
+    tf2::{lobby::Player, weapon_classes::PlayerClass},
+};
+use eframe::egui::{self, Align, Color32, Galley, Layout, Pos2, Rect, Sense, Ui, Vec2};
 use std::sync::Arc;
-
-use super::theme;
-use crate::tf2::{lobby::Player, weapon_classes::PlayerClass};
-use eframe::egui::{self, Align, Color32, Galley, Layout, Pos2, Rect, Response, Sense, Ui, Vec2};
 
 const MINT: Color32 = Color32::from_rgb(157, 241, 203);
 const OVERHEAL_FILL: Color32 = Color32::from_rgb(33, 72, 59);
@@ -51,10 +56,11 @@ impl HealthBadge {
 
 pub(super) fn show(
     ui: &mut Ui,
+    steamid: SteamID,
     name: Arc<Galley>,
     width: f32,
     health_badge: HealthBadge,
-) -> Response {
+) -> PlayerNameResponse {
     let above_base = matches!(health_badge.comparison, Some((_, amount)) if amount > 0);
     let (text_color, fill) = match health_badge.comparison {
         Some((_, amount)) if amount > 0 => (MINT, OVERHEAL_FILL),
@@ -73,7 +79,8 @@ pub(super) fn show(
     ui.allocate_ui_with_layout(size, Layout::top_down(Align::LEFT), |ui| {
         ui.set_min_size(size);
         let glow = above_base.then(|| ui.painter().add(egui::Shape::Noop));
-        let response = ui.add(egui::Label::new(Arc::clone(&name)));
+        let player_name = player_name::show(ui, steamid, Arc::clone(&name));
+        let response = &player_name.response;
         let badge = badge.translate(response.rect.min.to_vec2());
 
         if let Some(glow) = glow
@@ -90,7 +97,7 @@ pub(super) fn show(
                 text_color,
             );
         }
-        response
+        player_name
     })
     .inner
 }
@@ -223,6 +230,7 @@ mod tests {
                     let line = name.rows.last().unwrap().rect();
                     let response = show(
                         ui,
+                        SteamID::default(),
                         name,
                         width,
                         HealthBadge {
@@ -230,7 +238,7 @@ mod tests {
                             comparison: amount.map(|amount| (PlayerClass::Soldier, amount)),
                         },
                     );
-                    last_line = line.translate(response.rect.min.to_vec2());
+                    last_line = line.translate(response.response.rect.min.to_vec2());
                 });
             });
             let badge = output

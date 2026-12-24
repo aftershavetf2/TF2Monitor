@@ -1,3 +1,4 @@
+use super::player_name::{self, PlayerDetailsClick};
 use crate::tf2::steamapi::SteamProfileComment;
 use eframe::egui::{self, Color32, OpenUrl, RichText, Sense, Ui};
 use std::cell::Cell;
@@ -8,23 +9,31 @@ pub(super) fn add_profile_comments(
     comments: Option<&[SteamProfileComment]>,
     placeholder: &str,
     error: Option<&str>,
-) {
+) -> Option<PlayerDetailsClick> {
     let title = match comments {
         Some(comments) => format!("Profile Comments ({})", comments.len()),
         None => "Profile Comments".into(),
     };
-    let _ = super::disclosure::show(ui, "profile_comments", title, open, |ui| {
+    super::disclosure::show(ui, "profile_comments", title, open, |ui| {
         if let Some(error) = error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
 
         match comments {
             Some(comments) if !comments.is_empty() => {
-                ui.push_id("comments", |ui| {
-                    for (index, comment) in comments.iter().enumerate() {
-                        ui.push_id(index, |ui| add_comment_row(ui, comment));
-                    }
-                });
+                return ui
+                    .push_id("comments", |ui| {
+                        let mut details_click = None;
+                        for (index, comment) in comments.iter().enumerate() {
+                            if let Some(click) =
+                                ui.push_id(index, |ui| add_comment_row(ui, comment)).inner
+                            {
+                                details_click = Some(click);
+                            }
+                        }
+                        details_click
+                    })
+                    .inner;
             }
             Some(_) if error.is_none() => {
                 ui.label("No profile comments to display.");
@@ -34,10 +43,12 @@ pub(super) fn add_profile_comments(
             }
             _ => {}
         }
-    });
+        None
+    })
+    .flatten()
 }
 
-fn add_comment_row(ui: &mut Ui, row: &SteamProfileComment) {
+fn add_comment_row(ui: &mut Ui, row: &SteamProfileComment) -> Option<PlayerDetailsClick> {
     ui.vertical(|ui| {
         ui.horizontal_top(|ui| {
             let avatar = if row.avatar_thumb.is_empty() {
@@ -59,26 +70,30 @@ fn add_comment_row(ui: &mut Ui, row: &SteamProfileComment) {
                 .vertical(|ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let name = ui.add(
-                        egui::Label::new(RichText::new(&row.name).color(Color32::WHITE))
-                            .wrap()
-                            .sense(Sense::click()),
+                    let name = player_name::show(
+                        ui,
+                        row.steamid,
+                        RichText::new(&row.name).color(Color32::WHITE),
                     );
                     add_comment_body(ui, &row.comment);
                     name
                 })
                 .inner;
-            let response = avatar
-                .union(name)
-                .on_hover_text("View player on Steam History");
-            if response.clicked() {
+            if avatar
+                .on_hover_text("View player on Steam History")
+                .clicked()
+            {
                 ui.ctx().open_url(OpenUrl {
                     url: row.steamid.steam_history_url(),
                     new_tab: true,
                 });
             }
-        });
-    });
+            name.response.on_hover_text("View player details");
+            name.click
+        })
+        .inner
+    })
+    .inner
 }
 
 fn is_text_art(text: &str) -> bool {

@@ -1,13 +1,15 @@
 //! Spring layout of the friendships currently present on the server.
-use super::{colors, markings, theme};
+use super::{
+    colors, markings,
+    player_name::{self, PlayerDetailsClick, PlayerNameResponse},
+    theme,
+};
 use crate::{
     models::{AppWin, steamid::SteamID},
     tf2::lobby::{Lobby, Player, Team},
     tf2bd::player_lists::PlayerLists,
 };
-use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
-};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2, vec2};
 
 const CARD_SIZE: Vec2 = vec2(280.0, 54.0);
 // Bound the extra work in exceptionally dense friendship graphs. The cursor
@@ -486,18 +488,14 @@ pub fn show(app_win: &mut AppWin, ui: &mut Ui) {
     if state.advance_layout(dt, interaction.dragged) {
         ui.ctx().request_repaint();
     }
-    if let Some(steamid) = interaction.selected {
-        app_win.set_selected_player(steamid);
-    }
-    if let Some(steamid) = interaction.open_details {
-        app_win.open_player_details_window(steamid);
+    if let Some(click) = interaction.details_click {
+        click.apply(app_win, ui.ctx());
     }
 }
 
 #[derive(Default)]
 struct SceneInteraction {
-    selected: Option<SteamID>,
-    open_details: Option<SteamID>,
+    details_click: Option<PlayerDetailsClick>,
     dragged: Option<usize>,
 }
 
@@ -519,31 +517,22 @@ fn show_scene(
                 let node = &mut state.nodes[index];
                 let rect = Rect::from_center_size(node.position, state.card_size);
                 ui.expand_to_include_rect(rect.expand(30.0));
-                let response = ui.interact(
-                    rect,
-                    ui.scope_id().with(player.steamid.to_u64()),
-                    Sense::click_and_drag(),
-                );
-                if response.dragged() {
-                    node.position += response.drag_delta();
-                    interaction.dragged = Some(index);
-                }
-                if response.clicked() {
-                    interaction.selected = Some(player.steamid);
-                }
-                if response.double_clicked() {
-                    interaction.open_details = Some(player.steamid);
-                }
-                response
-                    .clone()
-                    .on_hover_text(format!("{}\nClick for details · drag to move", player.name));
-                paint_player_card(
+                let name = paint_player_card(
                     ui,
                     player,
                     rect,
                     lists,
-                    selected_player == Some(player.steamid) || response.hovered(),
+                    selected_player == Some(player.steamid),
                 );
+                if name.response.dragged() {
+                    node.position += name.response.drag_delta();
+                    interaction.dragged = Some(index);
+                }
+                if let Some(click) = name.click {
+                    interaction.details_click = Some(click);
+                }
+                name.response
+                    .on_hover_text("Click for details · drag to move");
             }
         });
     state.view = view;
@@ -650,8 +639,8 @@ fn paint_player_card(
     player: &Player,
     rect: Rect,
     lists: &PlayerLists,
-    highlighted: bool,
-) {
+    selected: bool,
+) -> PlayerNameResponse {
     let painter = ui.painter();
     let border = match player.team {
         Team::Blue => colors::TEAM_BLU_COLOR,
@@ -666,14 +655,6 @@ fn paint_player_card(
         Stroke::new(2.5_f32, border),
         StrokeKind::Inside,
     );
-    if highlighted {
-        painter.rect_stroke(
-            rect.expand(3.0),
-            8.0,
-            Stroke::new(1.0_f32, theme::TEXT),
-            StrokeKind::Outside,
-        );
-    }
     let avatar = Rect::from_min_size(rect.min + vec2(8.0, 9.0), Vec2::splat(36.0));
     if let Some(info) = &player.steam_info {
         egui::Image::new(&info.avatar_thumb)
@@ -689,7 +670,16 @@ fn paint_player_card(
             theme::TEXT,
         );
     }
-    paint_player_label(ui, player, rect, lists);
+    let name = paint_player_label(ui, player, rect, lists);
+    if selected || name.response.hovered() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            8.0,
+            Stroke::new(1.0_f32, theme::TEXT),
+            StrokeKind::Outside,
+        );
+    }
+    name
 }
 
 fn paint_canvas_help(ui: &Ui, canvas: Rect) {
@@ -730,7 +720,12 @@ fn player_badge_width(ui: &mut Ui, player: &Player, lists: &PlayerLists) -> f32 
     measure.min_size().x
 }
 
-fn paint_player_label(ui: &mut Ui, player: &Player, card: Rect, lists: &PlayerLists) {
+fn paint_player_label(
+    ui: &mut Ui,
+    player: &Player,
+    card: Rect,
+    lists: &PlayerLists,
+) -> PlayerNameResponse {
     let content = Rect::from_min_max(
         egui::pos2(card.left() + 53.0, card.top()),
         egui::pos2(card.right() - 8.0, card.bottom()),
@@ -751,7 +746,10 @@ fn paint_player_label(ui: &mut Ui, player: &Player, card: Rect, lists: &PlayerLi
     text.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(text);
     let badge_left = content.left() + galley.size().x + gap;
-    ui.painter().galley(
+    let name = player_name::paint_on_card(
+        ui,
+        player.steamid,
+        card,
         egui::pos2(content.left(), card.center().y - galley.size().y / 2.0),
         galley,
         theme::TEXT,
@@ -766,6 +764,7 @@ fn paint_player_label(ui: &mut Ui, player: &Player, card: Rect, lists: &PlayerLi
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     markings::add_reputation(&mut badges, player, lists);
+    name
 }
 
 fn card_edge(center: Pos2, toward: Pos2, card_size: Vec2) -> Pos2 {

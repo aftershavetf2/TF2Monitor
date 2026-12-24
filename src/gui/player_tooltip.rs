@@ -4,9 +4,7 @@ use eframe::egui::{Image, Ui};
 use super::{markings, playtime::add_playtime};
 
 pub fn add_player_tooltip(ui: &mut Ui, player: &Player, lists: &PlayerLists) {
-    ui.heading(format!("{} ({})", player.name, player.id));
-
-    // ui.heading(format!("({}) {}", player.id, &player.name));
+    ui.heading(format!("Player #{}", player.id));
 
     if let Some(steam_info) = &player.steam_info {
         let image = Image::from_uri(&steam_info.avatar_full)
