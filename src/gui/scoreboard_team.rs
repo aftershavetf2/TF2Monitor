@@ -217,7 +217,7 @@ fn show_player_row(
 
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.set_min_width(HOURS_COLUMN_MIN_WIDTH);
-        add_playtime(ui, player);
+        add_playtime(ui, player, "");
     });
 
     if app_win.app_settings.show_ping {

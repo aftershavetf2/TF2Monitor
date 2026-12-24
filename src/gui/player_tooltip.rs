@@ -19,7 +19,7 @@ pub fn add_player_tooltip(ui: &mut Ui, player: &Player, lists: &PlayerLists) {
         ));
     }
 
-    add_playtime(ui, player);
+    add_playtime(ui, player, "h");
 
     ui.label("");
 

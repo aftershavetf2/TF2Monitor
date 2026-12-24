@@ -287,7 +287,7 @@ fn add_profile_summary(
             if player.tf2_play_minutes == Tf2PlayMinutes::Loading && !loading {
                 ui.label(format!("TF2 playtime: {missing}"));
             } else {
-                add_playtime(ui, player);
+                add_playtime(ui, player, "h");
             }
 
             if player.friends.is_none() {
