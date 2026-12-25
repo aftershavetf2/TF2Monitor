@@ -16,6 +16,8 @@ use crate::{
 use eframe::egui::{self, Image, OpenUrl, ScrollArea, Ui, Vec2};
 use std::cell::Cell;
 
+const SHOW_SHADEFALL_STATS: bool = false;
+
 pub fn add_player_details_panel(app_win: &mut AppWin, ui: &mut Ui) {
     ui.heading("Player Details");
 
@@ -167,8 +169,10 @@ pub(super) fn add_player_details_for_steamid(
     }
 
     add_player_sourcebans(player, ui);
-    ui.add_space(12.0);
-    app_win.shadefall_stats.show(ui, steamid);
+    if SHOW_SHADEFALL_STATS {
+        ui.add_space(12.0);
+        app_win.shadefall_stats.show(ui, steamid);
+    }
 
     ui.label("");
 
@@ -528,6 +532,7 @@ mod tests {
         assert!(text.contains("Notes"));
         assert!(text.contains("Reason for flag"));
         assert!(text.contains("SteamHistory\nShadefall\nRep.TF"));
+        assert_eq!(text.lines().filter(|line| *line == "Shadefall").count(), 1);
         assert!(text.contains("Not on the current server"));
         assert!(!text.contains("Kick for "));
         assert!(!text.contains("not found"));
