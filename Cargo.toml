@@ -42,7 +42,7 @@ eframe = { version = "0.38.0", default-features = false, features = [
 
 egui_extras = { version = "0.38.0", features = ["all_loaders"] }
 
-image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 
 reqwest = { version = "0.13.5", features = ["blocking", "json"] }
 

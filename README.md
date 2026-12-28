@@ -18,6 +18,8 @@ TF2Monitor saves a text report in `lobbies/` when you change maps, disconnect, o
 
 ![Alt text](/screenshots/TF2Monitor.png?raw=true "TF2Monitor")
 
+The class icons are Valve's original Team Fortress 2 leaderboard textures, converted to PNG from the Steam game files. [Class icon source details](images/class-icons/README.md)
+
 ## Overview tab
 
 ![Alt text](/screenshots/Overview.png?raw=true "Overview")

@@ -2,7 +2,9 @@ use crate::tf2::{
     lobby::Player,
     weapon_classes::{PlayerClass, infer_player_class},
 };
-use eframe::egui::{self, Align2, Color32, FontId, Image, Rect, Sense, Ui};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Image, ImageSource, Rect, Sense, Ui, include_image,
+};
 use eframe::emath::GuiRounding;
 
 pub(super) const SYMBOL_SIZE: f32 = 25.0;
@@ -26,7 +28,7 @@ pub(super) fn add_player_class_symbol(ui: &mut Ui, class: Option<PlayerClass>) -
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &tooltip));
     if ui.is_rect_visible(rect) {
         if let Some(class) = class {
-            Image::new(class_icon_url(class)).paint_at(ui, rect);
+            Image::new(class_icon(class)).paint_at(ui, rect);
         } else {
             ui.painter().text(
                 rect.center(),
@@ -41,35 +43,17 @@ pub(super) fn add_player_class_symbol(ui: &mut Ui, class: Option<PlayerClass>) -
     rect
 }
 
-fn class_icon_url(class: PlayerClass) -> &'static str {
+fn class_icon(class: PlayerClass) -> ImageSource<'static> {
     match class {
-        PlayerClass::Scout => {
-            "https://wiki.teamfortress.com/w/images/thumb/a/ad/Leaderboard_class_scout.png/48px-Leaderboard_class_scout.png"
-        }
-        PlayerClass::Soldier => {
-            "https://wiki.teamfortress.com/w/images/thumb/9/96/Leaderboard_class_soldier.png/48px-Leaderboard_class_soldier.png"
-        }
-        PlayerClass::Pyro => {
-            "https://wiki.teamfortress.com/w/images/thumb/8/80/Leaderboard_class_pyro.png/48px-Leaderboard_class_pyro.png"
-        }
-        PlayerClass::Demoman => {
-            "https://wiki.teamfortress.com/w/images/thumb/4/47/Leaderboard_class_demoman.png/48px-Leaderboard_class_demoman.png"
-        }
-        PlayerClass::Heavy => {
-            "https://wiki.teamfortress.com/w/images/thumb/5/5a/Leaderboard_class_heavy.png/48px-Leaderboard_class_heavy.png"
-        }
-        PlayerClass::Engineer => {
-            "https://wiki.teamfortress.com/w/images/thumb/1/12/Leaderboard_class_engineer.png/48px-Leaderboard_class_engineer.png"
-        }
-        PlayerClass::Medic => {
-            "https://wiki.teamfortress.com/w/images/thumb/e/e5/Leaderboard_class_medic.png/48px-Leaderboard_class_medic.png"
-        }
-        PlayerClass::Sniper => {
-            "https://wiki.teamfortress.com/w/images/thumb/f/fe/Leaderboard_class_sniper.png/48px-Leaderboard_class_sniper.png"
-        }
-        PlayerClass::Spy => {
-            "https://wiki.teamfortress.com/w/images/thumb/3/33/Leaderboard_class_spy.png/48px-Leaderboard_class_spy.png"
-        }
+        PlayerClass::Scout => include_image!("../../images/class-icons/scout.png"),
+        PlayerClass::Soldier => include_image!("../../images/class-icons/soldier.png"),
+        PlayerClass::Pyro => include_image!("../../images/class-icons/pyro.png"),
+        PlayerClass::Demoman => include_image!("../../images/class-icons/demoman.png"),
+        PlayerClass::Heavy => include_image!("../../images/class-icons/heavy.png"),
+        PlayerClass::Engineer => include_image!("../../images/class-icons/engineer.png"),
+        PlayerClass::Medic => include_image!("../../images/class-icons/medic.png"),
+        PlayerClass::Sniper => include_image!("../../images/class-icons/sniper.png"),
+        PlayerClass::Spy => include_image!("../../images/class-icons/spy.png"),
     }
 }
 
@@ -77,33 +61,11 @@ fn class_icon_url(class: PlayerClass) -> &'static str {
 mod tests {
     use super::*;
     use crate::tf2::lobby::PlayerKill;
-    use egui::load::{ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
-    use std::sync::Arc;
-
-    struct SoldierIconLoader;
-
-    impl ImageLoader for SoldierIconLoader {
-        fn id(&self) -> &str {
-            "test_soldier_icon"
-        }
-
-        fn load(&self, _: &egui::Context, uri: &str, _: SizeHint) -> ImageLoadResult {
-            if uri
-                != "https://wiki.teamfortress.com/w/images/thumb/9/96/Leaderboard_class_soldier.png/48px-Leaderboard_class_soldier.png"
-            {
-                return Err(LoadError::NotSupported);
-            }
-            Ok(ImagePoll::Ready {
-                image: Arc::new(egui::ColorImage::filled([48, 48], Color32::WHITE)),
-            })
-        }
-
-        fn forget(&self, _: &str) {}
-        fn forget_all(&self) {}
-        fn byte_size(&self) -> usize {
-            0
-        }
-    }
+    use egui::load::TexturePoll;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
 
     fn player(weapons: &[&str]) -> Player {
         Player {
@@ -119,24 +81,56 @@ mod tests {
     }
 
     #[test]
-    fn scoreboard_draws_the_class_image_and_marks_unknown_classes() {
+    fn scoreboard_draws_all_nine_class_images_offline_and_marks_unknown_classes() {
+        use PlayerClass::*;
+
         let ctx = egui::Context::default();
         super::super::theme::install(&ctx);
-        ctx.add_image_loader(Arc::new(SoldierIconLoader));
-        let mut icon_bounds = Rect::NOTHING;
+        egui_extras::install_image_loaders(&ctx);
+        let classes = [
+            Scout, Soldier, Pyro, Demoman, Heavy, Engineer, Medic, Sniper, Spy,
+        ];
+        for class in classes {
+            let source = class_icon(class);
+            assert!(matches!(source, ImageSource::Bytes { .. }));
+            let image = Image::new(source);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match image.load_for_size(&ctx, egui::Vec2::splat(SYMBOL_SIZE)) {
+                    Ok(TexturePoll::Ready { texture }) => {
+                        assert_eq!(texture.size, egui::Vec2::splat(64.0));
+                        break;
+                    }
+                    Ok(TexturePoll::Pending { .. }) => {
+                        assert!(Instant::now() < deadline, "Timed out loading {class:?}");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("Failed to load {class:?}: {error}"),
+                }
+            }
+        }
+
+        let mut icon_bounds = Vec::new();
         let output = super::super::tests::run_ui(&ctx, Default::default(), |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(120.0, SYMBOL_SIZE),
-                egui::Layout::top_down_justified(egui::Align::Center),
-                |ui| icon_bounds = add_player_class_symbol(ui, Some(PlayerClass::Soldier)),
-            );
+            for class in classes {
+                icon_bounds.push(add_player_class_symbol(ui, Some(class)));
+            }
             let unknown = add_player_class_symbol(ui, None);
-            assert_eq!(icon_bounds.size(), egui::Vec2::splat(SYMBOL_SIZE));
-            assert_eq!(unknown.size(), icon_bounds.size());
+            assert_eq!(unknown.size(), egui::Vec2::splat(SYMBOL_SIZE));
         });
-        assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.brush.is_some() && rect.rect == icon_bounds)
-        }));
+        let mut textures = std::collections::HashSet::new();
+        for bounds in icon_bounds {
+            assert_eq!(bounds.size(), egui::Vec2::splat(SYMBOL_SIZE));
+            let brush = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.rect == bounds => rect.brush.as_ref(),
+                    _ => None,
+                })
+                .expect("Class icon should paint an image");
+            assert!(textures.insert(brush.fill_texture_id));
+        }
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "?")
         }));
